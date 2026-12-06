@@ -209,21 +209,24 @@ const TELEMETRY_WINDOW = 10;
 const MEMORY_LIMIT_BYTES = (Number(process.env.MEMORY_LIMIT_MB) || 512) * 1024 * 1024;
 
 const EBTelemetry = {
-    app: { s: [], updatedAt: null, voter: null, admin: null },
+    app:    { s: [], updatedAt: null, voter: null, admin: null },
     server: { s: [], updatedAt: null },
-    fb: { s: [], updatedAt: null },
-    auth: { s: [], updatedAt: null },
-    dbr: { s: [], updatedAt: null },
-    dbw: { s: [], updatedAt: null },
-    dbl: { s: [], updatedAt: null },
-    dbu: { s: [], updatedAt: null },
-    api: { s: [], updatedAt: null },
-    fail: { s: [], updatedAt: null },
-    cpu: { s: [], updatedAt: null },
-    mem: { s: [], updatedAt: null },
-    queue: { s: [], updatedAt: null },
-    vote: { submitted: 0, confirmed: 0, stuck: 0, updatedAt: null },
+    fb:     { s: [], updatedAt: null },
+    auth:   { s: [], updatedAt: null },
+    dbr:    { s: [], updatedAt: null },
+    dbw:    { s: [], updatedAt: null },
+    dbl:    { s: [], updatedAt: null },
+    dbu:    { s: [], updatedAt: null },
+    api:    { s: [], updatedAt: null },
+    fail:   { s: [], updatedAt: null },
+    cpu:    { s: [], updatedAt: null },
+    mem:    { s: [], updatedAt: null },
+    queue:  { s: [], updatedAt: null },
+    vote:   { submitted: 0, confirmed: 0, stuck: 0, updatedAt: null },
     httpBucket: { latencies: [], total: 0, errors5xx: 0 },
+    slowRequestTimestamps: [],
+    slowdownTimestamps: [],
+    connIncidents24h: [],
     rtdbConnected: null,
     providers: {
         render: { indicator: null, description: null, updatedAt: null },
@@ -251,6 +254,10 @@ app.use((req, res, next) => {
         EBTelemetry.httpBucket.latencies.push(ms);
         if (EBTelemetry.httpBucket.latencies.length > 500) EBTelemetry.httpBucket.latencies.shift();
         if (res.statusCode >= 500) EBTelemetry.httpBucket.errors5xx++;
+        if (ms > 1000) {
+            EBTelemetry.slowRequestTimestamps.push(Date.now());
+            if (EBTelemetry.slowRequestTimestamps.length > 500) EBTelemetry.slowRequestTimestamps.shift();
+        }
     });
     next();
 });
@@ -511,7 +518,7 @@ async function updateUnifiedElectionConfig({ expectedVersion, req, auditAction, 
         reason: reason ? sanitizeInput(String(reason)) : null,
         ip: req.ip || null,
         createdAt: admin.firestore.FieldValue.serverTimestamp()
-    }).catch(() => { });
+    }).catch(() => {});
 
     return { config: nextConfig, lifecycle };
 }
@@ -1991,7 +1998,7 @@ async function restoreElectionFromBackup(jsonData, providedHash) {
         };
     }
     await rtdb.ref("voterStatus").set(status);
-    await rtdb.ref("activeSessions").remove().catch(() => { });
+    await rtdb.ref("activeSessions").remove().catch(() => {});
     VerifiedShardCheckpoints.clear();
     await invalidateVotersCache();
     await refreshLocalCandidates();
@@ -2727,7 +2734,7 @@ async function getActiveSessionCountAndPrune() {
     }
 
     if (Object.keys(expiredUpdates).length > 0) {
-        await rtdb.ref("activeSessions").update(expiredUpdates).catch(() => { });
+        await rtdb.ref("activeSessions").update(expiredUpdates).catch(() => {});
     }
     return activeCount;
 }
@@ -3516,14 +3523,14 @@ function requireRole(role) {
         const userRole = String(req.user?.role || "").toLowerCase();
         const portalRoles = ["admin", "superadmin", "election_officer", "adviser", "advisor", "encoder"];
         const hasPermission = userRole === role ||
-            (role === "admin" && (userRole === "superadmin" || req.user?.admin === true)) ||
-            (role === "portal_staff" && portalRoles.includes(userRole));
+                             (role === "admin" && (userRole === "superadmin" || req.user?.admin === true)) ||
+                             (role === "portal_staff" && portalRoles.includes(userRole));
 
         if (!req.user || !hasPermission) {
-            logSecurityEvent("UNAUTHORIZED_ACCESS", req, {
-                requiredRole: role,
+            logSecurityEvent("UNAUTHORIZED_ACCESS", req, { 
+                requiredRole: role, 
                 userRole: userRole,
-                userEmail: req.user?.email
+                userEmail: req.user?.email 
             });
             return res.status(403).json({ error: "Forbidden: Insufficient privileges" });
         }
@@ -3661,8 +3668,8 @@ async function purgeElectionData() {
 
     // 3. Clear chain heads & RTDB voter statuses
     await deleteCollectionInBatches(db.collection("_meta"));
-    await rtdb.ref("voterStatus").remove().catch(() => { });
-    await rtdb.ref("activeSessions").remove().catch(() => { });
+    await rtdb.ref("voterStatus").remove().catch(() => {});
+    await rtdb.ref("activeSessions").remove().catch(() => {});
 }
 
 let initPromise = null;
@@ -3982,7 +3989,7 @@ app.post("/admin/login", adminLoginLimiter, async (req, res) => {
     }
 
     const userEmail = (decodedToken.email || "").trim().toLowerCase();
-
+    
     // 1. Resolve role from Firebase Auth Custom Claims, fallback to ADMIN_EMAIL allowlist if set
     let assignedRole = decodedToken.role || (decodedToken.admin === true ? "admin" : null);
 
@@ -4061,8 +4068,8 @@ app.post("/logout", async (req, res) => {
             try {
                 const decoded = jwt.verify(token, SECRET);
                 if (decoded?.jti) await revokeJti(decoded.jti);
-                if (decoded?.uid) await rtdb.ref(`activeSessions/${decoded.uid}`).remove().catch(() => { });
-            } catch (_) { }
+                if (decoded?.uid) await rtdb.ref(`activeSessions/${decoded.uid}`).remove().catch(() => {});
+            } catch (_) {}
         }
 
         res.clearCookie("__session", {
@@ -4568,22 +4575,22 @@ async function verifyHashChain(shardFilter = null, forceFullScan = false) {
 }
 
 async function monitorIntegrity() {
-    try {
-        const result = await verifyHashChain();
-        lastIntegrityResult = { valid: result.valid === true, at: Date.now(), message: result.message };
+  try {
+    const result = await verifyHashChain();
+    lastIntegrityResult = { valid: result.valid === true, at: Date.now(), message: result.message };
 
-        if (!result.valid) {
-            await createAlert(
-                "tamper",
-                "critical",
-                "🚨 Tamper Detected",
-                "Vote hash chain is broken.",
-                result
-            );
-        }
-    } catch (e) {
-        console.error("[INTEGRITY MONITOR]", e.message);
+    if (!result.valid) {
+        await createAlert(
+            "tamper",
+            "critical",
+            "🚨 Tamper Detected",
+            "Vote hash chain is broken.",
+            result
+        );
     }
+  } catch (e) {
+    console.error("[INTEGRITY MONITOR]", e.message);
+  }
 }
 setInterval(monitorIntegrity, 30 * 60 * 1000);
 
@@ -4950,47 +4957,47 @@ app.post("/verify-vote", rateLimit({
     windowMs: 60 * 1000,
     max: 20
 }), async (req, res) => {
-    try {
-        const { receipt, verificationCode } = req.body;
+  try {
+    const { receipt, verificationCode } = req.body;
 
-        if (typeof receipt !== "string" || typeof verificationCode !== "string" ||
-            !HEX64.test(receipt) || verificationCode.length > 64) {
-            return res.status(400).json({ error: "Missing or invalid data" });
-        }
-
-        // The receipt is the document ID: a direct get, no query needed.
-        const voteSnap = await db.collection("votes").doc(receipt).get();
-
-        if (!voteSnap.exists || voteSnap.data().type === "REVOCATION") {
-            return res.json({ found: false });
-        }
-
-        const vote = voteSnap.data();
-
-        const expectedCode = crypto.createHash("sha256")
-            .update(receipt + stableStringify(vote.selections))
-            .digest("hex")
-            .substring(0, 12);
-
-        if (verificationCode.length !== expectedCode.length) {
-            return res.json({ found: true, contentMatches: false });
-        }
-
-        const cleanCode = verificationCode.trim().toLowerCase();
-
-        const contentMatches = crypto.timingSafeEqual(
-            Buffer.from(expectedCode),
-            Buffer.from(cleanCode)
-        );
-
-        res.json({
-            found: true,
-            contentMatches
-        });
-    } catch (e) {
-        console.error("[VERIFY-VOTE]", e.message);
-        res.status(500).json({ error: "Verification failed" });
+    if (typeof receipt !== "string" || typeof verificationCode !== "string" ||
+        !HEX64.test(receipt) || verificationCode.length > 64) {
+        return res.status(400).json({ error: "Missing or invalid data" });
     }
+
+    // The receipt is the document ID: a direct get, no query needed.
+    const voteSnap = await db.collection("votes").doc(receipt).get();
+
+    if (!voteSnap.exists || voteSnap.data().type === "REVOCATION") {
+        return res.json({ found: false });
+    }
+
+    const vote = voteSnap.data();
+
+    const expectedCode = crypto.createHash("sha256")
+        .update(receipt + stableStringify(vote.selections))
+        .digest("hex")
+        .substring(0, 12);
+
+    if (verificationCode.length !== expectedCode.length) {
+        return res.json({ found: true, contentMatches: false });
+    }
+
+    const cleanCode = verificationCode.trim().toLowerCase();
+
+    const contentMatches = crypto.timingSafeEqual(
+        Buffer.from(expectedCode),
+        Buffer.from(cleanCode)
+    );
+
+    res.json({
+        found: true,
+        contentMatches
+    });
+  } catch (e) {
+    console.error("[VERIFY-VOTE]", e.message);
+    res.status(500).json({ error: "Verification failed" });
+  }
 });
 
 function stableStringify(obj) {
@@ -6585,8 +6592,8 @@ app.post("/admin/election/reset", requireAdminKey, async (req, res) => {
         for (const name of ["votes", "results", "_meta", "used_nonces", "receipt_recovery", "qr_recoveries", "qr_credentials", "qr_cred_by_voter"]) {
             await deleteCollectionInBatches(db.collection(name), 500);
         }
-        await rtdb.ref("voterStatus").remove().catch(() => { });
-        await rtdb.ref("activeSessions").remove().catch(() => { });
+        await rtdb.ref("voterStatus").remove().catch(() => {});
+        await rtdb.ref("activeSessions").remove().catch(() => {});
         VerifiedShardCheckpoints.clear();
         lastIntegrityResult = null;
 
@@ -7578,7 +7585,7 @@ async function runTelemetryProbe() {
     }
     EBTelemetry.httpBucket = { latencies: [], total: 0, errors5xx: 0 };
 
-    // 3. Firebase Firestore read latency & connectivity
+    // 3. Firebase Firestore read latency & RTDB write probe
     const fsStart = Date.now();
     try {
         await db.collection("settings").doc("config").get();
@@ -7586,22 +7593,58 @@ async function runTelemetryProbe() {
         EBTelemetry.push("dbl", fsMs);
         EBTelemetry.push("dbr", true);
         EBTelemetry.push("fb", EBTelemetry.rtdbConnected !== false);
+        if (fsMs > 400) EBTelemetry.slowdownTimestamps.push(now);
     } catch (_) {
         EBTelemetry.push("dbr", false);
         EBTelemetry.push("fb", false);
+        EBTelemetry.connIncidents24h.push(now);
     }
 
-    // 4. Voter & Admin Frontend Availability (Firebase Hosting / Cloudflare Pages)
-    const voterUrl = (process.env.VOTER_SITE_URL || allowedOrigins[0] || "").trim();
-    const adminUrl = (process.env.ADMIN_SITE_URL || (voterUrl ? `${voterUrl.replace(/\/$/, "")}/admin.html` : "")).trim();
+    // Lightweight RTDB write probe once per 60s so dbw is verified even before votes arrive
+    if (!EBTelemetry._lastDbwProbeAt || now - EBTelemetry._lastDbwProbeAt >= 60_000) {
+        EBTelemetry._lastDbwProbeAt = now;
+        try {
+            await rtdb.ref("_health/probe").set({ ts: now });
+            EBTelemetry.push("dbw", true);
+        } catch (_) {
+            EBTelemetry.push("dbw", false);
+            EBTelemetry.connIncidents24h.push(now);
+        }
+    }
+
+    // Prune 1h and 24h rolling windows
+    const oneHourAgo = now - 3600_000;
+    const oneDayAgo = now - 86400_000;
+    EBTelemetry.slowRequestTimestamps = EBTelemetry.slowRequestTimestamps.filter(t => t >= oneHourAgo);
+    EBTelemetry.slowdownTimestamps = EBTelemetry.slowdownTimestamps.filter(t => t >= oneHourAgo);
+    EBTelemetry.connIncidents24h = EBTelemetry.connIncidents24h.filter(t => t >= oneDayAgo);
+
+    // 4. Voter & Admin Frontend Availability (uses GET + /vote.html fallback if root returns 404)
+    const baseOrigin = (process.env.VOTER_SITE_URL || allowedOrigins[0] || "").trim().replace(/\/$/, "");
+    const voterUrl = process.env.VOTER_SITE_URL ? process.env.VOTER_SITE_URL.trim() : baseOrigin;
+    const adminUrl = (process.env.ADMIN_SITE_URL || (baseOrigin ? `${baseOrigin}/admin.html` : "")).trim();
+    async function probeUrl(url, fallbackUrl) {
+        if (!url) return null;
+        try {
+            const r = await axios.get(url, { timeout: 5000, maxRedirects: 5, validateStatus: s => s < 400 });
+            if (r.status < 400) return true;
+        } catch (_) {}
+        if (fallbackUrl && fallbackUrl !== url) {
+            try {
+                const r2 = await axios.get(fallbackUrl, { timeout: 5000, maxRedirects: 5, validateStatus: s => s < 400 });
+                if (r2.status < 400) return true;
+            } catch (_) {}
+        }
+        return false;
+    }
     if (voterUrl) {
         const [vOk, aOk] = await Promise.all([
-            axios.head(voterUrl, { timeout: 5000 }).then(() => true).catch(() => false),
-            adminUrl ? axios.head(adminUrl, { timeout: 5000 }).then(() => true).catch(() => false) : Promise.resolve(true)
+            probeUrl(voterUrl, baseOrigin ? `${baseOrigin}/vote.html` : null),
+            adminUrl ? probeUrl(adminUrl, null) : Promise.resolve(true)
         ]);
         EBTelemetry.app.voter = vOk;
         EBTelemetry.app.admin = aOk;
-        EBTelemetry.push("app", vOk && aOk);
+        EBTelemetry.push("app", Boolean(vOk && aOk));
     }
 
     // 5. Render & Cloudflare Public Status (cached 60s)
@@ -7617,8 +7660,8 @@ async function runTelemetryProbe() {
     EBTelemetry.push("server", renderOk);
 }
 
-setTimeout(() => { runTelemetryProbe().catch(() => { }); }, 4000);
-setInterval(() => { runTelemetryProbe().catch(() => { }); }, 30_000).unref();
+setTimeout(() => { runTelemetryProbe().catch(() => {}); }, 4000);
+setInterval(() => { runTelemetryProbe().catch(() => {}); }, 30_000).unref();
 
 function ageInMinutes(ts) {
     if (!ts) return null;
@@ -7629,25 +7672,34 @@ app.get("/api/admin/system-health/readings", requireAuth, requireRole("admin"), 
     const queueOn = liveSystemStatus?.isQueue === true;
     res.set("Cache-Control", "no-store");
     res.json({
-        app: { s: EBTelemetry.app.s, age: ageInMinutes(EBTelemetry.app.updatedAt), voter: EBTelemetry.app.voter, admin: EBTelemetry.app.admin },
+        app:    { s: EBTelemetry.app.s,    age: ageInMinutes(EBTelemetry.app.updatedAt),    voter: EBTelemetry.app.voter, admin: EBTelemetry.app.admin },
         server: { s: EBTelemetry.server.s, age: ageInMinutes(EBTelemetry.server.updatedAt) },
-        fb: { s: EBTelemetry.fb.s, age: ageInMinutes(EBTelemetry.fb.updatedAt) },
-        auth: { s: EBTelemetry.auth.s, age: ageInMinutes(EBTelemetry.auth.updatedAt) },
-        dbr: { s: EBTelemetry.dbr.s, age: ageInMinutes(EBTelemetry.dbr.updatedAt) },
-        dbw: { s: EBTelemetry.dbw.s, age: ageInMinutes(EBTelemetry.dbw.updatedAt) },
-        dbl: { s: EBTelemetry.dbl.s, age: ageInMinutes(EBTelemetry.dbl.updatedAt) },
-        dbu: { s: EBTelemetry.dbu.s, age: ageInMinutes(EBTelemetry.dbu.updatedAt) },
-        api: { s: EBTelemetry.api.s, age: ageInMinutes(EBTelemetry.api.updatedAt) },
-        fail: { s: EBTelemetry.fail.s, age: ageInMinutes(EBTelemetry.fail.updatedAt) },
-        cpu: { s: EBTelemetry.cpu.s, age: ageInMinutes(EBTelemetry.cpu.updatedAt) },
-        mem: { s: EBTelemetry.mem.s, age: ageInMinutes(EBTelemetry.mem.updatedAt) },
-        queue: { on: queueOn, s: EBTelemetry.queue.s, age: ageInMinutes(EBTelemetry.queue.updatedAt) },
-        vote: {
+        fb:     { s: EBTelemetry.fb.s,     age: ageInMinutes(EBTelemetry.fb.updatedAt) },
+        auth:   { s: EBTelemetry.auth.s,   age: ageInMinutes(EBTelemetry.auth.updatedAt) },
+        dbr:    { s: EBTelemetry.dbr.s,    age: ageInMinutes(EBTelemetry.dbr.updatedAt) },
+        dbw:    { s: EBTelemetry.dbw.s,    age: ageInMinutes(EBTelemetry.dbw.updatedAt) },
+        dbl:    { s: EBTelemetry.dbl.s,    age: ageInMinutes(EBTelemetry.dbl.updatedAt) },
+        dbu:    { s: EBTelemetry.dbu.s,    age: ageInMinutes(EBTelemetry.dbu.updatedAt) },
+        api:    { s: EBTelemetry.api.s,    age: ageInMinutes(EBTelemetry.api.updatedAt) },
+        fail:   { s: EBTelemetry.fail.s,   age: ageInMinutes(EBTelemetry.fail.updatedAt) },
+        cpu:    { s: EBTelemetry.cpu.s,    age: ageInMinutes(EBTelemetry.cpu.updatedAt) },
+        mem:    { s: EBTelemetry.mem.s,    age: ageInMinutes(EBTelemetry.mem.updatedAt) },
+        queue:  { on: queueOn, s: EBTelemetry.queue.s, age: ageInMinutes(EBTelemetry.queue.updatedAt) },
+        vote:   {
             live: isElectionLive(),
             submitted: EBTelemetry.vote.submitted,
             confirmed: EBTelemetry.vote.confirmed,
             stuck: EBTelemetry.vote.stuck,
             age: ageInMinutes(EBTelemetry.vote.updatedAt)
+        },
+        perf: {
+            slowRequestsLastHour: EBTelemetry.slowRequestTimestamps.length,
+            slowdownsLastHour: EBTelemetry.slowdownTimestamps.length,
+            uptimeSec: Math.round(process.uptime())
+        },
+        conn: {
+            rtdbConnected: EBTelemetry.rtdbConnected,
+            incidentsLast24h: EBTelemetry.connIncidents24h.length
         },
         providers: EBTelemetry.providers
     });
@@ -8168,7 +8220,7 @@ app.post("/admin/privacy/scrub", requireRole("superadmin"), async (req, res) => 
             return res.status(409).json({ error: "Stop the election before running the privacy scrub." });
         }
         let scrubbed = 0;
-        for (; ;) {
+        for (;;) {
             const snap = await db.collection("voters").orderBy("lastBallotId").limit(400).get();
             if (snap.empty) break;
             const batch = db.batch();
