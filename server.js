@@ -4628,6 +4628,66 @@ app.get("/admin/verify-chain", requireAuth, requireRole("admin"), async (req, re
     }
 });
 
+app.post("/admin/integrity-check", requireAuth, requireRole("admin"), verifyCSRF, async (req, res) => {
+    try {
+        const [chainInfo, totalVotesSnap, revocationSnap, votedVotersSnap] = await Promise.all([
+            verifyHashChain(null, true),
+            db.collection("votes").count().get(),
+            db.collection("votes").where("type", "==", "REVOCATION").count().get(),
+            db.collection("voters").where("hasVoted", "==", true).count().get()
+        ]);
+
+        const totalVoteDocs = totalVotesSnap.data().count;
+        const revocations = revocationSnap.data().count;
+        const activeBallots = Math.max(0, totalVoteDocs - (2 * revocations));
+        const votedVoters = votedVotersSnap.data().count;
+        const aggregateVoted = Number(GlobalCache.dashboard?.stats?.voted ?? 0);
+        const countsMatch = (activeBallots === votedVoters) && (activeBallots === aggregateVoted);
+
+        lastIntegrityResult = { valid: chainInfo.valid === true, at: Date.now(), message: chainInfo.message };
+        lastAggregateCheck = { valid: countsMatch, at: Date.now() };
+
+        if (!chainInfo.valid || !countsMatch) {
+            await alertManager.createAlert(
+                "vote_integrity",
+                "critical",
+                "Vote Integrity Check Failed",
+                !chainInfo.valid
+                    ? `Hash chain verification failed (${chainInfo.invalidCount} invalid record(s)).`
+                    : `Tally mismatch: ${activeBallots} active ballot(s), ${votedVoters} voted voter(s), ${aggregateVoted} in aggregate.`,
+                { chainInfo, activeBallots, votedVoters, aggregateVoted },
+                null
+            );
+        } else {
+            await alertManager.clearResolvedAlerts("vote_integrity");
+        }
+
+        await logAdminAction(req, "RUN_VOTE_INTEGRITY_CHECK", {
+            chainValid: chainInfo.valid,
+            activeBallots,
+            votedVoters,
+            aggregateVoted,
+            countsMatch
+        });
+
+        return res.json({
+            success: true,
+            checkedAt: new Date().toISOString(),
+            chain: chainInfo,
+            reconciliation: {
+                activeBallots,
+                votedVoters,
+                aggregateVoted,
+                revocations,
+                countsMatch
+            }
+        });
+    } catch (e) {
+        console.error("[INTEGRITY CHECK]", e);
+        return res.status(500).json({ error: "Vote integrity check failed: " + e.message });
+    }
+});
+
 app.post("/verify", loginLimiter, loginFailLimiter, async (req, res) => {
     if (!(await verifyCaptcha(req.body.captchaToken))) {
         return res.status(403).json({ error: "Captcha verification failed" });
@@ -5783,6 +5843,94 @@ app.post("/admin/voters/cache-refresh", async (req, res) => {
         res.json({ success: true, count: VotersStaticCache.data.length, cachedAt: VotersStaticCache.lastUpdated });
     } catch (e) {
         res.status(500).json({ error: "Cache refresh failed" });
+    }
+});
+
+app.get("/api/admin/voters/validation", requireAuth, requireRole("admin"), async (req, res) => {
+    try {
+        if (VotersStaticCache.data.length === 0) {
+            while (VotersStaticCache.isLoading) {
+                await new Promise(r => setTimeout(r, 25));
+            }
+            if (VotersStaticCache.data.length === 0) {
+                await loadVotersStaticCache();
+            }
+        }
+
+        const voters = Array.isArray(VotersStaticCache.data) ? VotersStaticCache.data : [];
+        const normName = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+
+        const byName = new Map();
+        const incomplete = [];
+        const issueIds = new Set();
+
+        for (const v of voters) {
+            const live = LiveVoterStatus[v.id] || {};
+            const hasVoted = live.hasVoted === true || v.hasVoted === true;
+            const key = normName(v.name);
+            if (key) {
+                if (!byName.has(key)) byName.set(key, []);
+                byName.get(key).push({ ...v, hasVoted });
+            }
+
+            const missing = [];
+            if (!v.name || !String(v.name).trim()) missing.push("Missing name");
+            const gNum = parseInt(String(v.grade || ""), 10);
+            if (!Number.isFinite(gNum) || gNum < 7 || gNum > 12) missing.push("Missing grade");
+            if (!v.section || !String(v.section).trim()) missing.push("Missing section");
+            if (!v.codeHash) missing.push("Missing access code");
+            if (!v.lvnLast4 || v.lvnLast4 === "????" || String(v.lvnLast4).length < 4) missing.push("Missing LVN");
+
+            if (missing.length > 0) {
+                issueIds.add(v.id);
+                incomplete.push({
+                    id: v.id,
+                    name: v.name || "Unknown",
+                    lvnMasked: v.lvnMasked || "••••????",
+                    grade: v.grade || "",
+                    section: v.section || "",
+                    hasVoted,
+                    missing
+                });
+            }
+        }
+
+        const duplicates = [];
+        let duplicateGroups = 0;
+        for (const [, group] of byName.entries()) {
+            if (group.length < 2) continue;
+            duplicateGroups++;
+            for (const v of group) {
+                issueIds.add(v.id);
+                duplicates.push({
+                    id: v.id,
+                    name: v.name || "Unknown",
+                    lvnMasked: v.lvnMasked || "••••????",
+                    grade: v.grade || "—",
+                    section: v.section || "—",
+                    hasVoted: v.hasVoted,
+                    match: `Exact Name (${group.length} records)`
+                });
+            }
+        }
+
+        res.set("Cache-Control", "no-store");
+        return res.json({
+            success: true,
+            checkedAt: new Date().toISOString(),
+            summary: {
+                recordsChecked: voters.length,
+                issuesFound: issueIds.size,
+                duplicateGroups,
+                duplicateCount: duplicates.length,
+                incompleteCount: incomplete.length
+            },
+            duplicates,
+            incomplete
+        });
+    } catch (e) {
+        console.error("[VOTER VALIDATION]", e);
+        return res.status(500).json({ error: "Failed to validate voter records." });
     }
 });
 
