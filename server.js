@@ -7612,6 +7612,43 @@ async function runTelemetryProbe() {
         }
     }
 
+    // 3b. Firebase Auth check (listUsers(1) every 60s) & RTDB active-connection usage % (dbu)
+    if (!EBTelemetry._lastAuthProbeAt || now - EBTelemetry._lastAuthProbeAt >= 60_000) {
+        EBTelemetry._lastAuthProbeAt = now;
+        try {
+            await admin.auth().listUsers(1);
+            EBTelemetry.push("auth", true);
+        } catch (_) {
+            EBTelemetry.push("auth", false);
+        }
+    }
+
+    try {
+        const activeConns = await getActiveSessionCount();
+        const maxConns = Number(process.env.RTDB_MAX_CONNECTIONS) || 100;
+        const usagePct = Math.min(100, Math.round((activeConns / maxConns) * 1000) / 10);
+        EBTelemetry.push("dbu", usagePct);
+    } catch (_) {}
+
+    // 3c. Queue longest-wait estimate when queue is enabled
+    if (liveSystemStatus?.isQueue === true) {
+        try {
+            const qSnap = await rtdb.ref("queue").once("value");
+            const qData = qSnap.val() || {};
+            let maxWaitMin = 0;
+            for (const gVal of Object.values(qData)) {
+                const lastPos = Number(gVal?.lastPosition || 0);
+                const servingUpTo = Number(gVal?.servingUpTo || QUEUE_MAX_ACTIVE);
+                const waiting = Math.max(0, lastPos - servingUpTo);
+                if (waiting > 0) {
+                    const est = Math.ceil(waiting / QUEUE_MAX_ACTIVE) * 5;
+                    if (est > maxWaitMin) maxWaitMin = est;
+                }
+            }
+            EBTelemetry.push("queue", maxWaitMin);
+        } catch (_) {}
+    }
+
     // Prune 1h and 24h rolling windows
     const oneHourAgo = now - 3600_000;
     const oneDayAgo = now - 86400_000;
