@@ -209,7 +209,7 @@ const TELEMETRY_WINDOW = 10;
 const MEMORY_LIMIT_BYTES = (Number(process.env.MEMORY_LIMIT_MB) || 512) * 1024 * 1024;
 
 const EBTelemetry = {
-    app:    { s: [], updatedAt: null, voter: null, admin: null },
+    app:    { s: [], updatedAt: null, voter: null, admin: null, detail: null },
     server: { s: [], updatedAt: null },
     fb:     { s: [], updatedAt: null },
     auth:   { s: [], updatedAt: null },
@@ -7689,20 +7689,47 @@ const TELEMETRY_IDLE_MS = Number(process.env.TELEMETRY_IDLE_INTERVAL_MS) || 300_
 const PROVIDER_STATUS_TTL_MS = 300_000;
 const QUEUE_GRADE_KEYS = ["7", "8", "9", "10", "11", "12"].map(g => `sessionG${g}`);
 
-async function probeUrl(url, fallbackUrl) {
-    if (!url) return null;
-    // HEAD first (no body transferred); a 1-byte Range GET is the fallback for hosts that reject HEAD.
-    const attempts = [
-        () => axios.head(url, { timeout: 5000, maxRedirects: 5, validateStatus: s => s < 400 }),
-        () => axios.get(url, { timeout: 5000, maxRedirects: 5, headers: { Range: "bytes=0-0" }, maxContentLength: 262144, validateStatus: s => s < 400 })
-    ];
-    for (const target of [url, fallbackUrl && fallbackUrl !== url ? fallbackUrl : null]) {
-        if (!target) continue;
+// Probe one site through a list of candidate URLs; returns { ok, detail }. The first reachable candidate wins.
+const PROBE_HEADERS = { "User-Agent": "Mozilla/5.0 (compatible; E-BotoHealthProbe/1.0)", "Accept": "text/html,*/*;q=0.8" };
+function describeProbeError(e) {
+    if (e && e.response) return `HTTP ${e.response.status}`;
+    return (e && (e.code || e.message)) ? String(e.code || e.message).slice(0, 40) : "no response";
+}
+async function probeSite(candidates) {
+    let lastDetail = "no URL configured";
+    for (const url of candidates) {
+        let host = url;
+        try { host = new URL(url).host + new URL(url).pathname; } catch (_) {}
+        // HEAD first (no body); a 1-byte Range GET covers hosts that reject HEAD.
+        const attempts = [
+            () => axios.head(url, { timeout: 5000, maxRedirects: 5, headers: PROBE_HEADERS, validateStatus: () => true }),
+            () => axios.get(url, { timeout: 5000, maxRedirects: 5, headers: { ...PROBE_HEADERS, Range: "bytes=0-0" }, maxContentLength: 262144, validateStatus: () => true })
+        ];
         for (const attempt of attempts) {
-            try { await attempt.call(null, target) ; return true; } catch (_) {}
+            try {
+                const r = await attempt();
+                const h = r.headers || {};
+                const challenged = (r.status === 403 || r.status === 503) && (h["cf-mitigated"] || /cloudflare/i.test(String(h.server || "")));
+                if (r.status < 400) return { ok: true, detail: null };
+                // A Cloudflare challenge answers from the edge: the site is up, only bots are being challenged.
+                if (challenged) return { ok: true, detail: "reachable (Cloudflare bot challenge)" };
+                lastDetail = `HTTP ${r.status} at ${host}`;
+            } catch (e) {
+                lastDetail = `${describeProbeError(e)} at ${host}`;
+            }
         }
     }
-    return false;
+    return { ok: false, detail: lastDetail };
+}
+
+// Public frontend URLs to probe. Localhost/dev origins are never probed (from a Render host they always fail).
+function getSiteProbeTargets() {
+    const clean = (u) => String(u || "").trim().replace(/\/$/, "");
+    const envVoter = clean(process.env.VOTER_SITE_URL), envAdmin = clean(process.env.ADMIN_SITE_URL);
+    const publicOrigins = allowedOrigins.map(clean).filter(o => /^https?:\/\//i.test(o) && !/(localhost|127\.0\.0\.1|0\.0\.0\.0)/i.test(o)).slice(0, 3);
+    const voter = envVoter ? [envVoter] : publicOrigins.flatMap(o => [`${o}/`, `${o}/vote.html`]);
+    const admin = envAdmin ? [envAdmin] : publicOrigins.flatMap(o => [`${o}/admin.html`, `${o}/admin`]);
+    return { voter, admin };
 }
 
 async function runTelemetryProbe() {
@@ -7795,17 +7822,19 @@ async function runTelemetryProbe() {
     // Voter/Admin frontend availability, at most once per 60s (HEAD, not a full page download)
     if (!EBTelemetry._lastAppProbeAt || now - EBTelemetry._lastAppProbeAt >= 60_000) {
         EBTelemetry._lastAppProbeAt = now;
-        const baseOrigin = (process.env.VOTER_SITE_URL || allowedOrigins[0] || "").trim().replace(/\/$/, "");
-        const voterUrl = process.env.VOTER_SITE_URL ? process.env.VOTER_SITE_URL.trim() : baseOrigin;
-        const adminUrl = (process.env.ADMIN_SITE_URL || (baseOrigin ? `${baseOrigin}/admin.html` : "")).trim();
-        if (voterUrl) {
-            const [vOk, aOk] = await Promise.all([
-                probeUrl(voterUrl, baseOrigin ? `${baseOrigin}/vote.html` : null),
-                adminUrl ? probeUrl(adminUrl, null) : Promise.resolve(true)
+        const { voter: voterCands, admin: adminCands } = getSiteProbeTargets();
+        if (voterCands.length) {
+            const [v, a] = await Promise.all([
+                probeSite(voterCands),
+                adminCands.length ? probeSite(adminCands) : Promise.resolve({ ok: true, detail: null })
             ]);
-            EBTelemetry.app.voter = vOk;
-            EBTelemetry.app.admin = aOk;
-            EBTelemetry.push("app", Boolean(vOk && aOk));
+            EBTelemetry.app.voter = v.ok;
+            EBTelemetry.app.admin = a.ok;
+            EBTelemetry.app.detail = { voter: v.ok ? null : v.detail, admin: a.ok ? null : a.detail };
+            EBTelemetry.push("app", Boolean(v.ok && a.ok));
+        } else if (!EBTelemetry._warnedNoSite) {
+            EBTelemetry._warnedNoSite = true;
+            console.warn("[TELEMETRY] No public frontend URL to probe. Set VOTER_SITE_URL (and ADMIN_SITE_URL) so site availability can be measured.");
         }
     }
 
@@ -7845,7 +7874,7 @@ app.get("/api/admin/system-health/readings", requireAuth, requireRole("admin"), 
     const queueOn = liveSystemStatus?.isQueue === true;
     res.set("Cache-Control", "no-store");
     res.json({
-        app:    { s: EBTelemetry.app.s,    age: ageInMinutes(EBTelemetry.app.updatedAt),    voter: EBTelemetry.app.voter, admin: EBTelemetry.app.admin },
+        app:    { s: EBTelemetry.app.s,    age: ageInMinutes(EBTelemetry.app.updatedAt),    voter: EBTelemetry.app.voter, admin: EBTelemetry.app.admin, detail: EBTelemetry.app.detail },
         server: { s: EBTelemetry.server.s, age: ageInMinutes(EBTelemetry.server.updatedAt) },
         fb:     { s: EBTelemetry.fb.s,     age: ageInMinutes(EBTelemetry.fb.updatedAt) },
         auth:   { s: EBTelemetry.auth.s,   age: ageInMinutes(EBTelemetry.auth.updatedAt) },
