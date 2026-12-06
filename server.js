@@ -227,6 +227,8 @@ const EBTelemetry = {
     slowRequestTimestamps: [],
     slowdownTimestamps: [],
     connIncidents24h: [],
+    requestLog1h: [],      // { ts, ms, status, route }
+    failedRequests: [],    // last 100 failed requests (>= 400)
     rtdbConnected: null,
     providers: {
         render: { indicator: null, description: null, updatedAt: null },
@@ -254,9 +256,32 @@ app.use((req, res, next) => {
         EBTelemetry.httpBucket.latencies.push(ms);
         if (EBTelemetry.httpBucket.latencies.length > 500) EBTelemetry.httpBucket.latencies.shift();
         if (res.statusCode >= 500) EBTelemetry.httpBucket.errors5xx++;
+        const ts = Date.now();
+        const routePath = (req.route && req.route.path) ? String(req.route.path) : req.path;
         if (ms > 1000) {
-            EBTelemetry.slowRequestTimestamps.push(Date.now());
+            EBTelemetry.slowRequestTimestamps.push(ts);
             if (EBTelemetry.slowRequestTimestamps.length > 500) EBTelemetry.slowRequestTimestamps.shift();
+        }
+        EBTelemetry.requestLog1h.push({ ts, ms, status: res.statusCode, route: `${req.method} ${routePath}` });
+        if (EBTelemetry.requestLog1h.length > 2000) EBTelemetry.requestLog1h.shift();
+
+        if (res.statusCode >= 400) {
+            let category = "Other";
+            if (req.path.startsWith("/vote") || req.path.startsWith("/verify-vote")) category = "Voting";
+            else if (req.path === "/verify" || req.path === "/admin/login") category = "Login";
+            else if (req.path.startsWith("/admin") || req.path.startsWith("/api/admin")) category = "Admin";
+            const reason = res.statusCode === 401 || res.statusCode === 403 ? "Unauthorized / Rejected"
+                : res.statusCode === 429 ? "Rate limit exceeded"
+                : res.statusCode >= 500 ? "Server error"
+                : "Bad request / Validation";
+            EBTelemetry.failedRequests.unshift({
+                timestamp: new Date(ts).toISOString(),
+                category,
+                whatFailed: `${req.method} ${req.path}`,
+                reason,
+                status: res.statusCode
+            });
+            if (EBTelemetry.failedRequests.length > 100) EBTelemetry.failedRequests.pop();
         }
     });
     next();
@@ -7655,6 +7680,7 @@ async function runTelemetryProbe() {
     EBTelemetry.slowRequestTimestamps = EBTelemetry.slowRequestTimestamps.filter(t => t >= oneHourAgo);
     EBTelemetry.slowdownTimestamps = EBTelemetry.slowdownTimestamps.filter(t => t >= oneHourAgo);
     EBTelemetry.connIncidents24h = EBTelemetry.connIncidents24h.filter(t => t >= oneDayAgo);
+    EBTelemetry.requestLog1h = EBTelemetry.requestLog1h.filter(r => r.ts >= oneHourAgo);
 
     // 4. Voter & Admin Frontend Availability (uses GET + /vote.html fallback if root returns 404)
     const baseOrigin = (process.env.VOTER_SITE_URL || allowedOrigins[0] || "").trim().replace(/\/$/, "");
@@ -7740,6 +7766,66 @@ app.get("/api/admin/system-health/readings", requireAuth, requireRole("admin"), 
         },
         providers: EBTelemetry.providers
     });
+});
+
+app.get("/api/admin/diagnostics", requireAuth, requireRole("admin"), async (req, res) => {
+    try {
+        const oneHourAgo = Date.now() - 3600_000;
+        const recent = EBTelemetry.requestLog1h.filter(r => r.ts >= oneHourAgo);
+        const total = recent.length;
+        const okCount = recent.filter(r => r.status < 500).length;
+        const successRatePct = total > 0 ? Math.round((okCount / total) * 1000) / 10 : null;
+        const avgReplyMs = total > 0 ? Math.round(recent.reduce((s, r) => s + r.ms, 0) / total) : null;
+
+        const byRoute = new Map();
+        for (const r of recent) {
+            let entry = byRoute.get(r.route);
+            if (!entry) { entry = { route: r.route, totalMs: 0, count: 0 }; byRoute.set(r.route, entry); }
+            entry.totalMs += r.ms;
+            entry.count++;
+        }
+        const slowest = Array.from(byRoute.values())
+            .map(e => ({ route: e.route, avgMs: Math.round(e.totalMs / e.count), count: e.count }))
+            .sort((a, b) => b.avgMs - a.avgMs)
+            .slice(0, 6);
+
+        const [activeAlerts, alertLogs] = await Promise.all([
+            alertManager.getActiveAlerts().catch(() => []),
+            alertManager.getAlertLogs(30).catch(() => [])
+        ]);
+
+        const normalizeTs = (t) => t?.toDate ? t.toDate().toISOString() : (t?._seconds ? new Date(t._seconds * 1000).toISOString() : null);
+        const notifications = [
+            ...activeAlerts.map(a => ({
+                id: a.id,
+                time: normalizeTs(a.createdAt),
+                title: a.title || a.type || "Alert",
+                message: a.message || "",
+                level: a.level || "minor",
+                status: a.acknowledged ? "Acknowledged" : "Active",
+                active: true
+            })),
+            ...alertLogs.map(l => ({
+                id: l.originalAlertId || l.id,
+                time: normalizeTs(l.loggedAt || l.createdAt),
+                title: l.title || l.type || "Alert",
+                message: l.message || "",
+                level: l.level || "minor",
+                status: "Dismissed",
+                active: false
+            }))
+        ];
+
+        res.set("Cache-Control", "no-store");
+        res.json({
+            api: { successRatePct, avgReplyMs, requestsLastHour: total, slowest },
+            failed: EBTelemetry.failedRequests,
+            notifications
+        });
+    } catch (e) {
+        console.error("[DIAGNOSTICS]", e);
+        res.status(500).json({ error: "Failed to load diagnostics" });
+    }
 });
 
 // ============================================
