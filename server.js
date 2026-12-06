@@ -4342,10 +4342,17 @@ app.get("/dashboard", async (req, res) => {
 
         res.set("Cache-Control", "no-store");
 
-        // While voting is open the public sees turnout only. Live candidate tallies allow vote-steering
+        let isOpenNow = liveSystemStatus.isLive === true && liveSystemStatus.isPaused !== true;
+        try {
+            const unified = await getUnifiedElectionConfig(false);
+            const lifecycle = ElectionMgmt.deriveElectionLifecycle(unified, Date.now());
+            isOpenNow = lifecycle.canVoteNow === true;
+        } catch (_) {}
+
+        // While voting is open the public sees turnout only. Live candidate tallies allow voter influence
         // and make small groups identifiable. Admins always see everything; set PUBLIC_LIVE_RESULTS=true
         // to restore the old public behaviour.
-        if (liveSystemStatus.isLive === true && process.env.PUBLIC_LIVE_RESULTS !== "true" &&
+        if (isOpenNow && process.env.PUBLIC_LIVE_RESULTS !== "true" &&
             !(await isAdminRequest(req))) {
             return res.json({
                 isLive: true,
@@ -4358,6 +4365,7 @@ app.get("/dashboard", async (req, res) => {
 
         return res.json({
             ...dashboard,
+            isLive: isOpenNow,
             lastUpdated: GlobalCache.timestamps.results || null
         });
 
