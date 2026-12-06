@@ -141,6 +141,12 @@ if (!privateKey) {
     process.exit(1);
 }
 
+const FIREBASE_DATABASE_URL = (process.env.FIREBASE_DATABASE_URL || "").trim() ||
+    `https://${process.env.FIREBASE_PROJECT_ID}-default-rtdb.asia-southeast1.firebasedatabase.app`;
+if (!process.env.FIREBASE_DATABASE_URL) {
+    console.warn("⚠️  FIREBASE_DATABASE_URL not set: defaulting to asia-southeast1 RTDB URL.");
+}
+
 try {
     admin.initializeApp({
         credential: admin.credential.cert({
@@ -148,7 +154,7 @@ try {
             clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
             privateKey: privateKey.replace(/\\n/g, '\n'),
         }),
-        databaseURL: `https://${process.env.FIREBASE_PROJECT_ID}-default-rtdb.asia-southeast1.firebasedatabase.app` // Ensure this matches your RTDB URL
+        databaseURL: FIREBASE_DATABASE_URL
     });
     console.log("Firebase Admin initialized successfully");
 } catch (error) {
@@ -197,21 +203,26 @@ app.use(cookieParser());
 
 // --- SECURITY: ENHANCED HELMET CONFIGURATION (FIXED FOR HELMET v7) ---
 
-const allowedOrigins = process.env.NODE_ENV === "production"
-    ? [
-        "https://tsf-g-digital-election.web.app",
-        "https://tanauanschooloffisheries.web.app",
-        "https://adesportstorres-v2.web.app",
-        "https://e-boto.pages.dev"
-    ]
-    : [
-        "http://127.0.0.1:5500",
-        "http://localhost:3000",
-        "https://tsf-g-digital-election.web.app",
-        "https://tanauanschooloffisheries.web.app",
-        "https://adesportstorres-v2.web.app",
-        "https://e-boto.pages.dev"
-    ];
+const envOrigins = (process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map(o => o.trim())
+    .filter(Boolean);
+
+const devDefaultOrigins = [
+    "http://127.0.0.1:5500",
+    "http://localhost:3000",
+    "http://localhost:5500"
+];
+
+const allowedOrigins = Array.from(new Set(
+    process.env.NODE_ENV === "production"
+        ? envOrigins
+        : [...devDefaultOrigins, ...envOrigins]
+));
+
+if (process.env.NODE_ENV === "production" && allowedOrigins.length === 0) {
+    console.warn("⚠️  ALLOWED_ORIGINS is empty in production: all browser CORS requests will be rejected.");
+}
 
 const corsOptions = {
     origin: function (origin, callback) {
@@ -282,10 +293,8 @@ app.use((req, res, next) => {
                 "https://identitytoolkit.googleapis.com",
                 "https://securetoken.googleapis.com",
                 "https://challenges.cloudflare.com",
-                "https://tsf-sslg-election-endpoint.onrender.com",
-                "https://tsf-g-digital-election.web.app",
-                "https://tanauanschooloffisheries.web.app",
-                "https://adesportstorres-v2.web.app"
+                ...(process.env.API_PUBLIC_URL ? [process.env.API_PUBLIC_URL.trim()] : []),
+                ...allowedOrigins
             ],
 
             fontSrc: [
@@ -307,14 +316,11 @@ app.use((req, res, next) => {
     })(req, res, next);
 });
 
-const ALLOWED_AI_ORIGINS = [
-    'https://tsf-g-digital-election.web.app/conversation',
-    'https://tsf-g-digital-election.web.app/conversation.html',
-    'https://tanauanschooloffisheries.web.app/conversation',
-    'https://tanauanschooloffisheries.web.app/conversation.html',
-    'https://tsf-g-digital-election.web.app',
-    'https://tanauanschooloffisheries.web.app'
-];
+const envAiOrigins = (process.env.ALLOWED_AI_ORIGINS || "")
+    .split(",")
+    .map(o => o.trim())
+    .filter(Boolean);
+const ALLOWED_AI_ORIGINS = envAiOrigins.length > 0 ? envAiOrigins : allowedOrigins;
 const AI_SERVICE_KEY = process.env.AI_SERVICE_KEY;
 if (!AI_SERVICE_KEY) {
     console.warn('⚠️  AI_SERVICE_KEY not set. AI Service authentication will be disabled.');
@@ -842,7 +848,7 @@ function getOrSetDeviceToken(req, res) {
         return crypto.createHash("sha256").update(`pc:${pcHeaderId}`).digest("hex");
     }
 
-    let deviceToken = req.cookies?.__e-boto_did || req.headers["x-tsf-device-id"];
+    let deviceToken = req.cookies?.["__e-boto_did"] || req.headers["x-tsf-device-id"];
     if (!deviceToken || !/^[a-f0-9]{32}$/.test(String(deviceToken))) {
         deviceToken = crypto.randomBytes(16).toString("hex");
         if (res && !res.headersSent) {
@@ -1939,7 +1945,7 @@ app.get('/api/firebase-config', (req, res) => {
         projectId: process.env.FIREBASE_PROJECT_ID,
         apiKey: process.env.FIREBASE_API_KEY, // Ensure this maps to the web API key
         authDomain: `${process.env.FIREBASE_PROJECT_ID}.firebaseapp.com`,
-        databaseURL: `https://${process.env.FIREBASE_PROJECT_ID}-default-rtdb.asia-southeast1.firebasedatabase.app`
+        databaseURL: FIREBASE_DATABASE_URL
     });
 });
 
