@@ -209,7 +209,7 @@ const TELEMETRY_WINDOW = 10;
 const MEMORY_LIMIT_BYTES = (Number(process.env.MEMORY_LIMIT_MB) || 512) * 1024 * 1024;
 
 const EBTelemetry = {
-    app:    { s: [], updatedAt: null, voter: null, admin: null, detail: null },
+    app:    { s: [], updatedAt: null, voter: null, admin: null },
     server: { s: [], updatedAt: null },
     fb:     { s: [], updatedAt: null },
     auth:   { s: [], updatedAt: null },
@@ -227,10 +227,7 @@ const EBTelemetry = {
     slowRequestTimestamps: [],
     slowdownTimestamps: [],
     connIncidents24h: [],
-    minutes: new Map(),    // minuteKey -> { n, ok, ms, routes: Map(route -> {n, ms}) }  (exact 60-min window, O(1) per request)
-    watchedAt: 0,          // last time an admin polled health/diagnostics (drives probe frequency)
-    lastHeavyAt: 0,        // last time the billable probes (Firestore/RTDB/Auth/HTTP) ran
-    probeRunning: false,
+    requestLog1h: [],      // { ts, ms, status, route }
     failedRequests: [],    // last 100 failed requests (>= 400)
     rtdbConnected: null,
     providers: {
@@ -238,38 +235,6 @@ const EBTelemetry = {
         cloudflare: { indicator: null, description: null, updatedAt: null },
         turnstile: { ok: 0, fail: 0, lastError: null, updatedAt: null }
     },
-    recordRequest(ts, route, ms, status) {
-        const k = Math.floor(ts / 60000);
-        let m = this.minutes.get(k);
-        if (!m) {
-            m = { n: 0, ok: 0, ms: 0, routes: new Map() };
-            this.minutes.set(k, m);
-            for (const key of this.minutes.keys()) { if (key < k - 59) this.minutes.delete(key); else break; }
-        }
-        m.n++; if (status < 500) m.ok++; m.ms += ms;
-        let r = m.routes.get(route);
-        if (!r) {
-            if (m.routes.size >= 300) route = "(other)";
-            r = m.routes.get(route) || { n: 0, ms: 0 };
-            m.routes.set(route, r);
-        }
-        r.n++; r.ms += ms;
-    },
-    hourSummary(now = Date.now()) {
-        const from = Math.floor(now / 60000) - 59;
-        let n = 0, ok = 0, ms = 0;
-        const routes = new Map();
-        for (const [k, m] of this.minutes) {
-            if (k < from) continue;
-            n += m.n; ok += m.ok; ms += m.ms;
-            for (const [route, r] of m.routes) {
-                const e = routes.get(route) || { route, n: 0, ms: 0 };
-                e.n += r.n; e.ms += r.ms; routes.set(route, e);
-            }
-        }
-        return { n, ok, ms, routes };
-    },
-    markWatched() { this.watchedAt = Date.now(); },
     push(key, val) {
         const slot = this[key];
         if (!slot || !Array.isArray(slot.s)) return;
@@ -281,7 +246,7 @@ const EBTelemetry = {
 
 // Track real HTTP latency & 5xx error rates without polluting metrics with health polls
 app.use((req, res, next) => {
-    if (req.path === "/api/system/health" || req.path === "/api/admin/system-health/readings" || req.path === "/api/admin/diagnostics") {
+    if (req.path === "/api/system/health" || req.path === "/api/admin/system-health/readings") {
         return next();
     }
     const startNs = process.hrtime.bigint();
@@ -292,16 +257,15 @@ app.use((req, res, next) => {
         if (EBTelemetry.httpBucket.latencies.length > 500) EBTelemetry.httpBucket.latencies.shift();
         if (res.statusCode >= 500) EBTelemetry.httpBucket.errors5xx++;
         const ts = Date.now();
-        // Route PATTERN only: raw paths can embed receipts/IDs and scanners would create unbounded keys.
-        const routePath = (req.route && req.route.path) ? String(req.route.path) : "(unmatched)";
+        const routePath = (req.route && req.route.path) ? String(req.route.path) : req.path;
         if (ms > 1000) {
             EBTelemetry.slowRequestTimestamps.push(ts);
             if (EBTelemetry.slowRequestTimestamps.length > 500) EBTelemetry.slowRequestTimestamps.shift();
         }
-        EBTelemetry.recordRequest(ts, `${req.method} ${routePath}`, ms, res.statusCode);
+        EBTelemetry.requestLog1h.push({ ts, ms, status: res.statusCode, route: `${req.method} ${routePath}` });
+        if (EBTelemetry.requestLog1h.length > 2000) EBTelemetry.requestLog1h.shift();
 
-        // Unmatched 404s are scanner noise; counting them above is enough and keeps the 100-slot list useful.
-        if (res.statusCode >= 400 && !(res.statusCode === 404 && routePath === "(unmatched)")) {
+        if (res.statusCode >= 400) {
             let category = "Other";
             if (req.path.startsWith("/vote") || req.path.startsWith("/verify-vote")) category = "Voting";
             else if (req.path === "/verify" || req.path === "/admin/login") category = "Login";
@@ -313,7 +277,7 @@ app.use((req, res, next) => {
             EBTelemetry.failedRequests.unshift({
                 timestamp: new Date(ts).toISOString(),
                 category,
-                whatFailed: `${req.method} ${routePath}`,
+                whatFailed: `${req.method} ${req.path}`,
                 reason,
                 status: res.statusCode
             });
@@ -750,28 +714,6 @@ async function initializeRealtimeListeners() {
 }
 
 initializeRealtimeListeners().catch(err => console.error("[RTDB INIT]", err));
-
-// activeSessions mirror: one initial download, then only deltas (was: full node download every 15s + every 30s).
-const LiveActiveSessions = new Map(); // uid -> startedAt (ms)
-let activeSessionsReady = false;
-async function initializeActiveSessionsMirror() {
-    try {
-        const ref = rtdb.ref("activeSessions");
-        const put = (snap) => {
-            const d = snap.val() || {};
-            LiveActiveSessions.set(snap.key, Number(d.startedAt || d.createdAt || d.lastSeenAt || Date.now()));
-        };
-        ref.on("child_added", put);
-        ref.on("child_changed", put);
-        ref.on("child_removed", (snap) => { LiveActiveSessions.delete(snap.key); });
-        await ref.once("value"); // served from the listener's local cache once synced
-        activeSessionsReady = true;
-    } catch (err) {
-        activeSessionsReady = false;
-        console.error("[RTDB INIT] activeSessions mirror failed, falling back to direct reads:", err.message);
-    }
-}
-initializeActiveSessionsMirror();
 
 const VotersStaticCache = {
     data: [],
@@ -2462,7 +2404,6 @@ class AlertManager {
             };
 
             await db.collection("alert_logs").add(logEntry);
-            this._logsCache = null;
 
             // Mark as dismissed (but keep for tracking)
             await alertRef.update({
@@ -2527,26 +2468,7 @@ class AlertManager {
         }
     }
 
-    // One snapshot listener replaces a Firestore query per poll: reads = changes only, and updates land instantly.
-    startLiveCache() {
-        if (this._liveUnsub) return;
-        this._liveUnsub = db.collection("system_alerts").where("active", "==", true).onSnapshot(
-            (snap) => { this._liveActive = snap.docs.map(d => ({ id: d.id, ...d.data() })); this._liveReady = true; },
-            (err) => {
-                console.error("[ALERT CACHE] listener error, falling back to queries:", err.message);
-                this._liveReady = false; this._liveUnsub = null;
-                setTimeout(() => this.startLiveCache(), 15000).unref?.();
-            }
-        );
-    }
-
     async getActiveAlerts() {
-        if (this._liveReady) {
-            const priority = { critical: 4, major: 3, minor: 2, normal: 1 };
-            return this._liveActive.map(a => ({ ...a })).sort((a, b) =>
-                (priority[b.level] || 0) - (priority[a.level] || 0) ||
-                (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
-        }
         try {
             const now = admin.firestore.Timestamp.now();
             const snapshot = await db.collection("system_alerts")
@@ -2585,18 +2507,13 @@ class AlertManager {
     }
 
     async getAlertLogs(limit = 50) {
-        // 30s TTL cache, dropped the moment a log is written (dismissAlert), so it is never stale after a change.
-        const c = this._logsCache;
-        if (c && c.limit >= limit && Date.now() - c.at < 30000) return c.rows.slice(0, limit);
         try {
             const snapshot = await db.collection("alert_logs")
                 .orderBy("loggedAt", "desc")
                 .limit(limit)
                 .get();
 
-            const rows = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-            this._logsCache = { at: Date.now(), limit, rows };
-            return rows;
+            return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
         } catch (e) {
             console.error("[ALERT ERROR] Failed to get alert logs:", e);
             return [];
@@ -2816,7 +2733,6 @@ class AlertManager {
 }
 
 const alertManager = new AlertManager();
-alertManager.startLiveCache();
 
 // Legacy function for backward compatibility
 async function createAlert(type, level, title, message, meta = {}, expiresInMs = null) {
@@ -2824,18 +2740,6 @@ async function createAlert(type, level, title, message, meta = {}, expiresInMs =
 }
 
 async function getActiveSessionCountAndPrune() {
-    if (activeSessionsReady) {
-        const now = Date.now();
-        const SESSION_TTL_MS = 15 * 60 * 1000;
-        const expired = {};
-        let active = 0, hasExpired = false;
-        for (const [uid, startedAt] of LiveActiveSessions) {
-            if (now - startedAt > SESSION_TTL_MS) { expired[uid] = null; hasExpired = true; LiveActiveSessions.delete(uid); }
-            else active++;
-        }
-        if (hasExpired) await rtdb.ref("activeSessions").update(expired).catch(() => {});
-        return active;
-    }
     const snap = await rtdb.ref("activeSessions").once("value");
     if (!snap.exists()) return 0;
 
@@ -3473,9 +3377,9 @@ async function refreshLocalResults() {
 
             leaderboard[position] = list.map(candidate => ({
                 id: String(candidate.id),
-                name: candidate.name,
-                party: candidate.party,
-                hash: candidate.hash,
+                name: candidate.name || "",
+                party: candidate.party || "",
+                hash: candidate.hash || hashCandidateId(String(candidate.id)),
                 votes: 0,
                 breakdown: {}
             }));
@@ -4724,6 +4628,65 @@ app.get("/admin/verify-chain", requireAuth, requireRole("admin"), async (req, re
     }
 });
 
+app.post("/admin/integrity-check", requireAuth, requireRole("admin"), verifyCSRF, async (req, res) => {
+    try {
+        const [chainInfo, totalVotesSnap, revocationSnap, votedVotersSnap] = await Promise.all([
+            verifyHashChain(null, true),
+            db.collection("votes").count().get(),
+            db.collection("votes").where("type", "==", "REVOCATION").count().get(),
+            db.collection("voters").where("hasVoted", "==", true).count().get()
+        ]);
+
+        const totalVoteDocs = totalVotesSnap.data().count;
+        const revocations = revocationSnap.data().count;
+        const activeBallots = Math.max(0, totalVoteDocs - (2 * revocations));
+        const votedVoters = votedVotersSnap.data().count;
+        const aggregateVoted = Number(GlobalCache.dashboard?.stats?.voted ?? 0);
+        const countsMatch = (activeBallots === votedVoters) && (activeBallots === aggregateVoted);
+
+        lastIntegrityResult = { valid: chainInfo.valid === true, at: Date.now(), message: chainInfo.message };
+        lastAggregateCheck = { valid: countsMatch, at: Date.now() };
+
+        if (!chainInfo.valid || !countsMatch) {
+            await alertManager.createAlert(
+                "vote_integrity",
+                "critical",
+                "Vote Integrity Check Failed",
+                !chainInfo.valid
+                    ? `Hash chain verification failed (${chainInfo.invalidCount} invalid record(s)).`
+                    : `Tally mismatch: ${activeBallots} active ballot(s), ${votedVoters} voted voter(s), ${aggregateVoted} in aggregate.`,
+                { chainInfo, activeBallots, votedVoters, aggregateVoted },
+                null
+            );
+        } else {
+            await alertManager.clearResolvedAlerts("vote_integrity");
+        }
+
+        await logAdminAction(req, "RUN_VOTE_INTEGRITY_CHECK", {
+            chainValid: chainInfo.valid,
+            activeBallots,
+            votedVoters,
+            aggregateVoted,
+            countsMatch
+        });
+
+        return res.json({
+            success: true,
+            checkedAt: new Date().toISOString(),
+            chain: chainInfo,
+            reconciliation: {
+                activeBallots,
+                votedVoters,
+                aggregateVoted,
+                revocations,
+                countsMatch
+            }
+        });
+    } catch (e) {
+        console.error("[INTEGRITY CHECK]", e);
+        return res.status(500).json({ error: "Vote integrity check failed: " + e.message });
+    }
+});
 
 app.post("/verify", loginLimiter, loginFailLimiter, async (req, res) => {
     if (!(await verifyCaptcha(req.body.captchaToken))) {
@@ -5883,6 +5846,93 @@ app.post("/admin/voters/cache-refresh", async (req, res) => {
     }
 });
 
+app.get("/api/admin/voters/validation", requireAuth, requireRole("admin"), async (req, res) => {
+    try {
+        if (VotersStaticCache.data.length === 0) {
+            while (VotersStaticCache.isLoading) {
+                await new Promise(r => setTimeout(r, 25));
+            }
+            if (VotersStaticCache.data.length === 0) {
+                await loadVotersStaticCache();
+            }
+        }
+
+        const voters = Array.isArray(VotersStaticCache.data) ? VotersStaticCache.data : [];
+        const normName = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+
+        const byName = new Map();
+        const incomplete = [];
+        const issueIds = new Set();
+
+        for (const v of voters) {
+            const live = LiveVoterStatus[v.id] || {};
+            const hasVoted = live.hasVoted === true || v.hasVoted === true;
+            const key = normName(v.name);
+            if (key) {
+                if (!byName.has(key)) byName.set(key, []);
+                byName.get(key).push({ ...v, hasVoted });
+            }
+
+            const missing = [];
+            if (!v.name || !String(v.name).trim()) missing.push("Missing name");
+            const gNum = parseInt(String(v.grade || ""), 10);
+            if (!Number.isFinite(gNum) || gNum < 7 || gNum > 12) missing.push("Missing grade");
+            if (!v.section || !String(v.section).trim()) missing.push("Missing section");
+            if (!v.codeHash) missing.push("Missing access code");
+            if (!v.lvnLast4 || v.lvnLast4 === "????" || String(v.lvnLast4).length < 4) missing.push("Missing LVN");
+
+            if (missing.length > 0) {
+                issueIds.add(v.id);
+                incomplete.push({
+                    id: v.id,
+                    name: v.name || "Unknown",
+                    lvnMasked: v.lvnMasked || "••••????",
+                    grade: v.grade || "",
+                    section: v.section || "",
+                    hasVoted,
+                    missing
+                });
+            }
+        }
+
+        const duplicates = [];
+        let duplicateGroups = 0;
+        for (const [, group] of byName.entries()) {
+            if (group.length < 2) continue;
+            duplicateGroups++;
+            for (const v of group) {
+                issueIds.add(v.id);
+                duplicates.push({
+                    id: v.id,
+                    name: v.name || "Unknown",
+                    lvnMasked: v.lvnMasked || "••••????",
+                    grade: v.grade || "—",
+                    section: v.section || "—",
+                    hasVoted: v.hasVoted,
+                    match: `Exact Name (${group.length} records)`
+                });
+            }
+        }
+
+        res.set("Cache-Control", "no-store");
+        return res.json({
+            success: true,
+            checkedAt: new Date().toISOString(),
+            summary: {
+                recordsChecked: voters.length,
+                issuesFound: issueIds.size,
+                duplicateGroups,
+                duplicateCount: duplicates.length,
+                incompleteCount: incomplete.length
+            },
+            duplicates,
+            incomplete
+        });
+    } catch (e) {
+        console.error("[VOTER VALIDATION]", e);
+        return res.status(500).json({ error: "Failed to validate voter records." });
+    }
+});
 
 app.post("/admin/voters/add", async (req, res) => {
     const electionConfig = await getUnifiedElectionConfig(false);
@@ -6254,9 +6304,7 @@ app.post("/admin/voters/delete", async (req, res) => {
 
         await voterRef.delete();
         await statusRef.remove();
-        // Drop the one record locally instead of re-reading the whole voters collection.
-        VotersStaticCache.data = VotersStaticCache.data.filter(v => v.id !== docId);
-        VotersStaticCache.lastUpdated = new Date().toISOString();
+        await invalidateVotersCache();
 
         await logAdminAction(req, "VOTER_DELETE", {
             voterId: docId,
@@ -6543,16 +6591,21 @@ app.post("/admin/publish/candidates", async (req, res) => {
 });
 
 app.post("/admin/publish/results", async (req, res) => {
-    const success = await refreshLocalResults();
-    if (success) {
-        await db.collection("app_config").doc("results_public").set({
-            ...GlobalCache.dashboard,
+    try {
+        const success = await refreshLocalResults();
+        if (!success) {
+            return res.status(500).json({ error: "Update Failed: could not refresh results." });
+        }
+        const payload = removeUndefined({
+            ...(GlobalCache.dashboard || {}),
             lastUpdated: new Date().toISOString()
         });
-        await logAdminAction(req, "RETALLY", { ok: true });
-        res.json({ success: true });
-    } else {
-        res.status(500).json({ error: "Update Failed" });
+        await db.collection("app_config").doc("results_public").set(payload);
+        await logAdminAction(req, "PUBLISH_RESULTS", { ok: true });
+        return res.json({ success: true });
+    } catch (e) {
+        console.error("[PUBLISH RESULTS]", e);
+        return res.status(500).json({ error: "Publish results failed: " + (e.message || "Unknown error") });
     }
 });
 
@@ -7684,61 +7737,10 @@ async function fetchStatusPageSummary(url, target) {
     }
 }
 
-const TELEMETRY_ACTIVE_MS = 60_000;                                   // admin watching: billable probes every 30s tick
-const TELEMETRY_IDLE_MS = Number(process.env.TELEMETRY_IDLE_INTERVAL_MS) || 300_000; // nobody watching: every 5 min
-const PROVIDER_STATUS_TTL_MS = 300_000;
-const QUEUE_GRADE_KEYS = ["7", "8", "9", "10", "11", "12"].map(g => `sessionG${g}`);
-
-// Probe one site through a list of candidate URLs; returns { ok, detail }. The first reachable candidate wins.
-const PROBE_HEADERS = { "User-Agent": "Mozilla/5.0 (compatible; E-BotoHealthProbe/1.0)", "Accept": "text/html,*/*;q=0.8" };
-function describeProbeError(e) {
-    if (e && e.response) return `HTTP ${e.response.status}`;
-    return (e && (e.code || e.message)) ? String(e.code || e.message).slice(0, 40) : "no response";
-}
-async function probeSite(candidates) {
-    let lastDetail = "no URL configured";
-    for (const url of candidates) {
-        let host = url;
-        try { host = new URL(url).host + new URL(url).pathname; } catch (_) {}
-        // HEAD first (no body); a 1-byte Range GET covers hosts that reject HEAD.
-        const attempts = [
-            () => axios.head(url, { timeout: 5000, maxRedirects: 5, headers: PROBE_HEADERS, validateStatus: () => true }),
-            () => axios.get(url, { timeout: 5000, maxRedirects: 5, headers: { ...PROBE_HEADERS, Range: "bytes=0-0" }, maxContentLength: 262144, validateStatus: () => true })
-        ];
-        for (const attempt of attempts) {
-            try {
-                const r = await attempt();
-                const h = r.headers || {};
-                const challenged = (r.status === 403 || r.status === 503) && (h["cf-mitigated"] || /cloudflare/i.test(String(h.server || "")));
-                if (r.status < 400) return { ok: true, detail: null };
-                // A Cloudflare challenge answers from the edge: the site is up, only bots are being challenged.
-                if (challenged) return { ok: true, detail: "reachable (Cloudflare bot challenge)" };
-                lastDetail = `HTTP ${r.status} at ${host}`;
-            } catch (e) {
-                lastDetail = `${describeProbeError(e)} at ${host}`;
-            }
-        }
-    }
-    return { ok: false, detail: lastDetail };
-}
-
-// Public frontend URLs to probe. Localhost/dev origins are never probed (from a Render host they always fail).
-function getSiteProbeTargets() {
-    const clean = (u) => String(u || "").trim().replace(/\/$/, "");
-    const envVoter = clean(process.env.VOTER_SITE_URL), envAdmin = clean(process.env.ADMIN_SITE_URL);
-    const publicOrigins = allowedOrigins.map(clean).filter(o => /^https?:\/\//i.test(o) && !/(localhost|127\.0\.0\.1|0\.0\.0\.0)/i.test(o)).slice(0, 3);
-    const voter = envVoter ? [envVoter] : publicOrigins.flatMap(o => [`${o}/`, `${o}/vote.html`]);
-    const admin = envAdmin ? [envAdmin] : publicOrigins.flatMap(o => [`${o}/admin.html`, `${o}/admin`]);
-    return { voter, admin };
-}
-
 async function runTelemetryProbe() {
-    if (EBTelemetry.probeRunning) return;
-    EBTelemetry.probeRunning = true;
-    try {
     const now = Date.now();
 
-    // ---- Local, free metrics: always sampled (no network) ----
+    // 1. Node Process CPU % & Memory %
     const cpuDelta = process.cpuUsage(_lastCpuUsage);
     const elapsedMs = Math.max(1, now - _lastCpuTimeMs);
     _lastCpuUsage = process.cpuUsage();
@@ -7748,31 +7750,20 @@ async function runTelemetryProbe() {
     EBTelemetry.push("cpu", cpuPercent);
     EBTelemetry.push("mem", memPercent);
 
+    // 2. Roll up HTTP API latency (median) & 5xx error %
     const b = EBTelemetry.httpBucket;
     if (b.latencies.length > 0) {
         const sorted = [...b.latencies].sort((x, y) => x - y);
-        EBTelemetry.push("api", Math.round(sorted[Math.floor(sorted.length / 2)]));
+        const median = Math.round(sorted[Math.floor(sorted.length / 2)]);
+        EBTelemetry.push("api", median);
     }
-    if (b.total > 0) EBTelemetry.push("fail", Math.round((b.errors5xx / b.total) * 1000) / 10);
+    if (b.total > 0) {
+        const errPct = Math.round((b.errors5xx / b.total) * 1000) / 10;
+        EBTelemetry.push("fail", errPct);
+    }
     EBTelemetry.httpBucket = { latencies: [], total: 0, errors5xx: 0 };
 
-    try {
-        const maxConns = Number(process.env.RTDB_MAX_CONNECTIONS) || 100;
-        EBTelemetry.push("dbu", Math.min(100, Math.round((await getActiveSessionCount() / maxConns) * 1000) / 10)); // in-memory: 0 reads
-    } catch (_) {}
-
-    const oneHourAgo = now - 3600_000;
-    const oneDayAgo = now - 86400_000;
-    EBTelemetry.slowRequestTimestamps = EBTelemetry.slowRequestTimestamps.filter(t => t >= oneHourAgo);
-    EBTelemetry.slowdownTimestamps = EBTelemetry.slowdownTimestamps.filter(t => t >= oneHourAgo);
-    EBTelemetry.connIncidents24h = EBTelemetry.connIncidents24h.filter(t => t >= oneDayAgo);
-
-    // ---- Billable / outbound probes: fast while an admin is watching, slow otherwise ----
-    const watched = now - EBTelemetry.watchedAt < TELEMETRY_ACTIVE_MS;
-    if (!watched && now - EBTelemetry.lastHeavyAt < TELEMETRY_IDLE_MS) return;
-    EBTelemetry.lastHeavyAt = now;
-
-    // Firestore read latency (1 doc read)
+    // 3. Firebase Firestore read latency & RTDB write probe
     const fsStart = Date.now();
     try {
         await db.collection("settings").doc("config").get();
@@ -7787,94 +7778,117 @@ async function runTelemetryProbe() {
         EBTelemetry.connIncidents24h.push(now);
     }
 
-    // RTDB write verification, at most once per 60s
+    // Lightweight RTDB write probe once per 60s so dbw is verified even before votes arrive
     if (!EBTelemetry._lastDbwProbeAt || now - EBTelemetry._lastDbwProbeAt >= 60_000) {
         EBTelemetry._lastDbwProbeAt = now;
-        try { await rtdb.ref("_health/probe").set({ ts: now }); EBTelemetry.push("dbw", true); }
-        catch (_) { EBTelemetry.push("dbw", false); EBTelemetry.connIncidents24h.push(now); }
+        try {
+            await rtdb.ref("_health/probe").set({ ts: now });
+            EBTelemetry.push("dbw", true);
+        } catch (_) {
+            EBTelemetry.push("dbw", false);
+            EBTelemetry.connIncidents24h.push(now);
+        }
     }
 
-    // Firebase Auth reachability, at most once per 60s
+    // 3b. Firebase Auth check (listUsers(1) every 60s) & RTDB active-connection usage % (dbu)
     if (!EBTelemetry._lastAuthProbeAt || now - EBTelemetry._lastAuthProbeAt >= 60_000) {
         EBTelemetry._lastAuthProbeAt = now;
-        try { await admin.auth().listUsers(1); EBTelemetry.push("auth", true); }
-        catch (_) { EBTelemetry.push("auth", false); }
+        try {
+            await admin.auth().listUsers(1);
+            EBTelemetry.push("auth", true);
+        } catch (_) {
+            EBTelemetry.push("auth", false);
+        }
     }
 
-    // Queue wait estimate: two tiny scalars per grade (the old code downloaded every queued user under /queue)
+    try {
+        const activeConns = await getActiveSessionCount();
+        const maxConns = Number(process.env.RTDB_MAX_CONNECTIONS) || 100;
+        const usagePct = Math.min(100, Math.round((activeConns / maxConns) * 1000) / 10);
+        EBTelemetry.push("dbu", usagePct);
+    } catch (_) {}
+
+    // 3c. Queue longest-wait estimate when queue is enabled
     if (liveSystemStatus?.isQueue === true) {
         try {
-            const snaps = await Promise.all(QUEUE_GRADE_KEYS.flatMap(k => [
-                rtdb.ref(`queue/${k}/lastPosition`).once("value"),
-                rtdb.ref(`queue/${k}/servingUpTo`).once("value")
-            ]));
+            const qSnap = await rtdb.ref("queue").once("value");
+            const qData = qSnap.val() || {};
             let maxWaitMin = 0;
-            for (let i = 0; i < snaps.length; i += 2) {
-                const lastPos = Number(snaps[i].val() || 0);
-                const servingUpTo = Number(snaps[i + 1].val() || QUEUE_MAX_ACTIVE);
+            for (const gVal of Object.values(qData)) {
+                const lastPos = Number(gVal?.lastPosition || 0);
+                const servingUpTo = Number(gVal?.servingUpTo || QUEUE_MAX_ACTIVE);
                 const waiting = Math.max(0, lastPos - servingUpTo);
-                if (waiting > 0) maxWaitMin = Math.max(maxWaitMin, Math.ceil(waiting / QUEUE_MAX_ACTIVE) * 5);
+                if (waiting > 0) {
+                    const est = Math.ceil(waiting / QUEUE_MAX_ACTIVE) * 5;
+                    if (est > maxWaitMin) maxWaitMin = est;
+                }
             }
             EBTelemetry.push("queue", maxWaitMin);
         } catch (_) {}
     }
 
-    // Voter/Admin frontend availability, at most once per 60s (HEAD, not a full page download)
-    if (!EBTelemetry._lastAppProbeAt || now - EBTelemetry._lastAppProbeAt >= 60_000) {
-        EBTelemetry._lastAppProbeAt = now;
-        const { voter: voterCands, admin: adminCands } = getSiteProbeTargets();
-        if (voterCands.length) {
-            const [v, a] = await Promise.all([
-                probeSite(voterCands),
-                adminCands.length ? probeSite(adminCands) : Promise.resolve({ ok: true, detail: null })
-            ]);
-            EBTelemetry.app.voter = v.ok;
-            EBTelemetry.app.admin = a.ok;
-            EBTelemetry.app.detail = { voter: v.ok ? null : v.detail, admin: a.ok ? null : a.detail };
-            EBTelemetry.push("app", Boolean(v.ok && a.ok));
-        } else if (!EBTelemetry._warnedNoSite) {
-            EBTelemetry._warnedNoSite = true;
-            console.warn("[TELEMETRY] No public frontend URL to probe. Set VOTER_SITE_URL (and ADMIN_SITE_URL) so site availability can be measured.");
+    // Prune 1h and 24h rolling windows
+    const oneHourAgo = now - 3600_000;
+    const oneDayAgo = now - 86400_000;
+    EBTelemetry.slowRequestTimestamps = EBTelemetry.slowRequestTimestamps.filter(t => t >= oneHourAgo);
+    EBTelemetry.slowdownTimestamps = EBTelemetry.slowdownTimestamps.filter(t => t >= oneHourAgo);
+    EBTelemetry.connIncidents24h = EBTelemetry.connIncidents24h.filter(t => t >= oneDayAgo);
+    EBTelemetry.requestLog1h = EBTelemetry.requestLog1h.filter(r => r.ts >= oneHourAgo);
+
+    // 4. Voter & Admin Frontend Availability (uses GET + /vote.html fallback if root returns 404)
+    const baseOrigin = (process.env.VOTER_SITE_URL || allowedOrigins[0] || "").trim().replace(/\/$/, "");
+    const voterUrl = process.env.VOTER_SITE_URL ? process.env.VOTER_SITE_URL.trim() : baseOrigin;
+    const adminUrl = (process.env.ADMIN_SITE_URL || (baseOrigin ? `${baseOrigin}/admin.html` : "")).trim();
+    async function probeUrl(url, fallbackUrl) {
+        if (!url) return null;
+        try {
+            const r = await axios.get(url, { timeout: 5000, maxRedirects: 5, validateStatus: s => s < 400 });
+            if (r.status < 400) return true;
+        } catch (_) {}
+        if (fallbackUrl && fallbackUrl !== url) {
+            try {
+                const r2 = await axios.get(fallbackUrl, { timeout: 5000, maxRedirects: 5, validateStatus: s => s < 400 });
+                if (r2.status < 400) return true;
+            } catch (_) {}
         }
+        return false;
+    }
+    if (voterUrl) {
+        const [vOk, aOk] = await Promise.all([
+            probeUrl(voterUrl, baseOrigin ? `${baseOrigin}/vote.html` : null),
+            adminUrl ? probeUrl(adminUrl, null) : Promise.resolve(true)
+        ]);
+        EBTelemetry.app.voter = vOk;
+        EBTelemetry.app.admin = aOk;
+        EBTelemetry.push("app", Boolean(vOk && aOk));
     }
 
-    // Render & Cloudflare public status (cached 5 min)
-    if (now - _lastProviderStatusAt >= PROVIDER_STATUS_TTL_MS) {
+    // 5. Render & Cloudflare Public Status (cached 60s)
+    if (now - _lastProviderStatusAt >= 60_000) {
         _lastProviderStatusAt = now;
         await Promise.all([
             fetchStatusPageSummary("https://status.render.com/api/v2/status.json", EBTelemetry.providers.render),
             fetchStatusPageSummary("https://www.cloudflarestatus.com/api/v2/status.json", EBTelemetry.providers.cloudflare)
         ]);
     }
+
     const renderOk = !["major", "critical"].includes(EBTelemetry.providers.render.indicator);
     EBTelemetry.push("server", renderOk);
-    } finally {
-        EBTelemetry.probeRunning = false;
-    }
 }
 
 setTimeout(() => { runTelemetryProbe().catch(() => {}); }, 4000);
 setInterval(() => { runTelemetryProbe().catch(() => {}); }, 30_000).unref();
-
-// First poll after an idle spell: refresh now (bounded wait) so the admin never sees 5-minute-old numbers as "live".
-async function ensureFreshTelemetry() {
-    EBTelemetry.markWatched();
-    if (Date.now() - EBTelemetry.lastHeavyAt > 35_000) {
-        await Promise.race([runTelemetryProbe().catch(() => {}), new Promise(r => setTimeout(r, 3500))]);
-    }
-}
 
 function ageInMinutes(ts) {
     if (!ts) return null;
     return Math.round(((Date.now() - ts) / 60000) * 10) / 10;
 }
 
-app.get("/api/admin/system-health/readings", requireAuth, requireRole("admin"), async (req, res) => {
-    await ensureFreshTelemetry();
+app.get("/api/admin/system-health/readings", requireAuth, requireRole("admin"), (req, res) => {
     const queueOn = liveSystemStatus?.isQueue === true;
     res.set("Cache-Control", "no-store");
     res.json({
-        app:    { s: EBTelemetry.app.s,    age: ageInMinutes(EBTelemetry.app.updatedAt),    voter: EBTelemetry.app.voter, admin: EBTelemetry.app.admin, detail: EBTelemetry.app.detail },
+        app:    { s: EBTelemetry.app.s,    age: ageInMinutes(EBTelemetry.app.updatedAt),    voter: EBTelemetry.app.voter, admin: EBTelemetry.app.admin },
         server: { s: EBTelemetry.server.s, age: ageInMinutes(EBTelemetry.server.updatedAt) },
         fb:     { s: EBTelemetry.fb.s,     age: ageInMinutes(EBTelemetry.fb.updatedAt) },
         auth:   { s: EBTelemetry.auth.s,   age: ageInMinutes(EBTelemetry.auth.updatedAt) },
@@ -7909,13 +7923,22 @@ app.get("/api/admin/system-health/readings", requireAuth, requireRole("admin"), 
 
 app.get("/api/admin/diagnostics", requireAuth, requireRole("admin"), async (req, res) => {
     try {
-        EBTelemetry.markWatched();
-        const sum = EBTelemetry.hourSummary();
-        const total = sum.n;
-        const successRatePct = total > 0 ? Math.round((sum.ok / total) * 1000) / 10 : null;
-        const avgReplyMs = total > 0 ? Math.round(sum.ms / total) : null;
-        const slowest = Array.from(sum.routes.values())
-            .map(e => ({ route: e.route, avgMs: Math.round(e.ms / e.n), count: e.n }))
+        const oneHourAgo = Date.now() - 3600_000;
+        const recent = EBTelemetry.requestLog1h.filter(r => r.ts >= oneHourAgo);
+        const total = recent.length;
+        const okCount = recent.filter(r => r.status < 500).length;
+        const successRatePct = total > 0 ? Math.round((okCount / total) * 1000) / 10 : null;
+        const avgReplyMs = total > 0 ? Math.round(recent.reduce((s, r) => s + r.ms, 0) / total) : null;
+
+        const byRoute = new Map();
+        for (const r of recent) {
+            let entry = byRoute.get(r.route);
+            if (!entry) { entry = { route: r.route, totalMs: 0, count: 0 }; byRoute.set(r.route, entry); }
+            entry.totalMs += r.ms;
+            entry.count++;
+        }
+        const slowest = Array.from(byRoute.values())
+            .map(e => ({ route: e.route, avgMs: Math.round(e.totalMs / e.count), count: e.count }))
             .sort((a, b) => b.avgMs - a.avgMs)
             .slice(0, 6);
 
@@ -7955,125 +7978,6 @@ app.get("/api/admin/diagnostics", requireAuth, requireRole("admin"), async (req,
     } catch (e) {
         console.error("[DIAGNOSTICS]", e);
         res.status(500).json({ error: "Failed to load diagnostics" });
-    }
-});
-
-
-// ============================================================================
-// VOTE INTEGRITY CHECK (explicit full verification; single-flight + short cooldown)
-// ============================================================================
-let integrityRun = null;
-let lastIntegrityReport = null;
-const INTEGRITY_COOLDOWN_MS = 30_000;
-
-async function runIntegrityCheckOnce(req, mode) {
-    const chain = await verifyHashChain(null, mode !== "quick");   // "full" re-reads every ballot; "quick" verifies only new ballots since the last verified checkpoint
-    lastIntegrityResult = { valid: chain.valid === true, at: Date.now(), message: chain.message };
-
-    // count() aggregations are billed per 1000 index entries, not per document.
-    const [totalSnap, revSnap, votedSnap] = await Promise.all([
-        db.collection("votes").count().get(),
-        db.collection("votes").where("type", "==", "REVOCATION").count().get(),
-        db.collection("voters").where("hasVoted", "==", true).count().get()
-    ]);
-    const revocations = revSnap.data().count;
-    const activeBallots = totalSnap.data().count - 2 * revocations;   // each revocation cancels exactly one ballot
-    const votedVoters = votedSnap.data().count;
-    const aggregateVoted = Number(GlobalCache.dashboard?.stats?.voted ?? 0);   // in-memory dashboard: 0 reads
-
-    // The dashboard aggregate is flushed every ~30s; comparing inside that window would raise a false alarm.
-    const pending = dashboardDirty || dashboardSaving || Date.now() - lastVoteCommittedAt < 45000;
-    // While votes are still being committed the three sources can legitimately differ for a moment: report it as pending, never as tampering.
-    const countsMatch = activeBallots === votedVoters && aggregateVoted === activeBallots;
-
-    const report = {
-        success: true, mode, checkedAt: new Date().toISOString(),
-        chain: { valid: chain.valid === true, totalVotes: chain.totalVotes || 0, invalidCount: chain.invalidCount || 0, message: chain.message },
-        reconciliation: { activeBallots, votedVoters, aggregateVoted, revocations, countsMatch, pending }
-    };
-
-    if (!pending) lastAggregateCheck = { valid: countsMatch, at: Date.now() };
-    const ok = report.chain.valid && countsMatch;
-    if (ok) await alertManager.clearResolvedAlerts("vote_integrity").catch(() => {});
-    else if (!report.chain.valid || (!countsMatch && !pending)) {
-        await createAlert("vote_integrity", "critical", "Integrity Check Failed",
-            "Manual integrity check found a hash-chain or count mismatch.",
-            { chainValid: report.chain.valid, activeBallots, votedVoters, aggregateVoted });
-    }
-    await logAdminAction(req, "INTEGRITY_CHECK", { mode, chainValid: report.chain.valid, countsMatch, activeBallots, votedVoters });
-    return report;
-}
-
-app.post("/admin/integrity-check", requireAuth, requireRole("admin"), async (req, res) => {
-    try {
-        const mode = req.body?.mode === "quick" ? "quick" : "full";
-        if (integrityRun) return res.json(await integrityRun);   // piggy-back on the run already in progress
-        if (lastIntegrityReport && lastIntegrityReport.mode === mode && Date.now() - lastIntegrityReport.at < INTEGRITY_COOLDOWN_MS) {
-            return res.json({ ...lastIntegrityReport.report, cached: true });
-        }
-        integrityRun = runIntegrityCheckOnce(req, mode)
-            .then(report => { lastIntegrityReport = { at: Date.now(), mode, report }; return report; })
-            .finally(() => { integrityRun = null; });
-        res.json(await integrityRun);
-    } catch (e) {
-        console.error("[INTEGRITY CHECK]", e);
-        res.status(500).json({ error: "Integrity check failed" });
-    }
-});
-
-// ============================================================================
-// VOTER VALIDATION (duplicates / incomplete) - pure in-memory, 0 Firestore reads, memoized per cache version
-// ============================================================================
-let _validationMemo = { key: null, payload: null };
-const normName = (s) => String(s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toUpperCase().replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
-
-app.get("/api/admin/voters/validation", requireAuth, requireRole("admin"), async (req, res) => {
-    try {
-        if (!Array.isArray(VotersStaticCache.data) || VotersStaticCache.data.length === 0) await loadVotersStaticCache();
-        const voters = VotersStaticCache.data || [];
-        const key = `${VotersStaticCache.lastUpdated}|${voters.length}`;
-        if (_validationMemo.key !== key) {
-            const groups = new Map();
-            const incomplete = [];
-            for (const v of voters) {
-                const n = normName(v.name);
-                if (n) { const g = groups.get(n); if (g) g.push(v); else groups.set(n, [v]); }
-                const missing = [];
-                if (!n) missing.push("Missing name");
-                const gNum = parseInt(String(v.grade || ""), 10);
-                const gradeOk = String(v.grade || "") === FACULTY_GRADE_LEVEL || (Number.isFinite(gNum) && gNum >= 7 && gNum <= 12);
-                if (!gradeOk) missing.push("Missing grade");
-                if (!v.section || !String(v.section).trim()) missing.push("Missing section");
-                if (!v.codeHash) missing.push("Missing access code");
-                if (!v.lvnLast4 || v.lvnLast4 === "????" || String(v.lvnLast4).length < 4) missing.push("Missing LVN");
-                if (missing.length) incomplete.push({ id: v.id, name: v.name || "(no name)", lvnMasked: v.lvnMasked, grade: v.grade, section: v.section, missing });
-            }
-            const duplicates = [];
-            let duplicateGroups = 0;
-            for (const [n, list] of groups) {
-                if (list.length < 2) continue;
-                duplicateGroups++;
-                for (const v of list) {
-                    const live = LiveVoterStatus[v.id];
-                    duplicates.push({ id: v.id, name: v.name, lvnMasked: v.lvnMasked, grade: v.grade, section: v.section,
-                        match: `Exact Name (${list.length} records)`, hasVoted: live?.hasVoted === true });
-                }
-            }
-            const issueIds = new Set([...duplicates.map(d => d.id), ...incomplete.map(i => i.id)]);
-            _validationMemo = { key, payload: {
-                success: true, generatedAt: new Date().toISOString(), cacheUpdatedAt: VotersStaticCache.lastUpdated,
-                summary: { recordsChecked: voters.length, issuesFound: issueIds.size, duplicateCount: duplicates.length, duplicateGroups, incompleteCount: incomplete.length },
-                duplicates, incomplete
-            } };
-        }
-        // hasVoted is live (RTDB mirror), so refresh just that flag on top of the memoized structure.
-        const payload = _validationMemo.payload;
-        const out = { ...payload, duplicates: payload.duplicates.map(d => ({ ...d, hasVoted: LiveVoterStatus[d.id]?.hasVoted === true })) };
-        res.set("Cache-Control", "no-store");
-        res.json(out);
-    } catch (e) {
-        console.error("[VALIDATION]", e);
-        res.status(500).json({ error: "Validation failed" });
     }
 });
 
