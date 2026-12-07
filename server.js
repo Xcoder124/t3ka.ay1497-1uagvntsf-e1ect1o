@@ -8301,6 +8301,7 @@ app.get("/admin/manual-verifications", async (req, res) => {
         }));
         return res.json({ success: true, items });
     } catch (e) {
+        console.error("[GET /admin/manual-verifications]", e);
         return res.status(500).json({ error: "Failed to load manual verifications." });
     }
 });
