@@ -5769,17 +5769,26 @@ app.use("/admin", requireAuth, requireRole("admin"), adminLimiter, (req, res, ne
 
 app.get("/admin/voters", async (req, res) => {
     try {
-        if (VotersStaticCache.data.length === 0) {
+        res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+        res.set("Pragma", "no-cache");
+
+        const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
+        if (forceRefresh) {
+            await invalidateVotersCache();
+        } else if (VotersStaticCache.data.length === 0 || !VotersStaticCache.lastUpdated) {
             while (VotersStaticCache.isLoading) {
                 await new Promise(r => setTimeout(r, 25));
             }
-            if (VotersStaticCache.data.length === 0) {
+            if (VotersStaticCache.data.length === 0 || !VotersStaticCache.lastUpdated) {
                 await loadVotersStaticCache();
             }
         }
 
-        const page = Math.max(1, parseInt(req.query.page || "1", 10));
-        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || "50", 10)));
+        const returnAll = req.query.all === "1" || req.query.all === "true" || req.query.limit === "all";
+        const page = returnAll ? 1 : Math.max(1, parseInt(req.query.page || "1", 10));
+        const limit = returnAll
+            ? Math.max(1, VotersStaticCache.data.length)
+            : Math.min(100, Math.max(1, parseInt(req.query.limit || "50", 10)));
 
         const gradeFilter = sanitizeInput(req.query.grade || "ALL");
         const search = sanitizeInput((req.query.search || "").toLowerCase().trim());
@@ -5982,6 +5991,16 @@ app.post("/admin/voters/add", async (req, res) => {
         const precomputedBcryptCode = await bcrypt.hash(accessCode.toUpperCase(), 10);
         const precomputedEncryptedCode = encryptAccessCode(accessCode);
 
+        // Ensure VotersStaticCache is initialized before building lookup map
+        if (!VotersStaticCache.lastUpdated) {
+            while (VotersStaticCache.isLoading) {
+                await new Promise(r => setTimeout(r, 25));
+            }
+            if (!VotersStaticCache.lastUpdated) {
+                await loadVotersStaticCache();
+            }
+        }
+
         // Build lookup map from in-memory VotersStaticCache (0 Firestore reads!)
         const existingByName = new Map();
         for (const v of VotersStaticCache.data) {
@@ -6062,9 +6081,19 @@ app.post("/admin/voters/add", async (req, res) => {
             await batch.commit();
         }
 
-        // Incrementally update in-memory cache (0 Firestore reads!)
+        // Incrementally update in-memory cache and sort (0 Firestore reads!)
         if (newCacheEntries.length > 0) {
+            for (const entry of newCacheEntries) {
+                if (!LiveVoterStatus[entry.id]) {
+                    LiveVoterStatus[entry.id] = { hasVoted: false, isMissed: false, integrityStatus: "PENDING", votingStatus: "PENDING" };
+                }
+            }
             VotersStaticCache.data.push(...newCacheEntries);
+            VotersStaticCache.data.sort((a, b) => {
+                const gDiff = (parseInt(a.grade) || 0) - (parseInt(b.grade) || 0);
+                if (gDiff !== 0) return gDiff;
+                return (a.name || "").localeCompare(b.name || "");
+            });
             VotersStaticCache.lastUpdated = new Date().toISOString();
         }
 
@@ -6244,7 +6273,7 @@ app.post("/ai/voters/add", requireAIServiceOnly, aiMutationLimiter, async (req, 
 
         await batch.commit();
 
-        invalidateVotersCacheSoon(); // debounced: avoids 10k voter reads per request
+        await invalidateVotersCache();
 
         await logSecurityEvent("AI_SERVICE_ADD_VOTERS", req, {
             grade: targetGrade,
