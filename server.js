@@ -5746,6 +5746,110 @@ app.get("/admin/users", requireAuth, requireRole("admin"), async (req, res) => {
 // Create Admin with Custom Claim
 const ASSIGNABLE_ROLES = ["admin", "superadmin", "election_officer"];
 
+app.post("/admin/users/invite-batch", requireAuth, requireRole("superadmin"), verifyCSRF, async (req, res) => {
+    try {
+        const list = Array.isArray(req.body?.invitations) ? req.body.invitations : [];
+        if (list.length === 0) {
+            return res.status(400).json({ error: "Provide at least 1 admin invitation." });
+        }
+        if (list.length > 10) {
+            return res.status(400).json({ error: "Maximum of 10 invitations per batch." });
+        }
+
+        const roleMap = {
+            superadmin: "superadmin",
+            "super admin": "superadmin",
+            admin: "admin",
+            "election admin": "admin",
+            election_officer: "election_officer",
+            "election officer": "election_officer",
+            encoder: "election_officer"
+        };
+
+        const seenEmails = new Set();
+        const cleaned = [];
+        for (let i = 0; i < list.length; i++) {
+            const item = list[i] || {};
+            const name = sanitizeInput(String(item.name || "")).trim();
+            const email = String(item.email || "").trim().toLowerCase();
+            const rawRole = String(item.role || "admin").trim().toLowerCase();
+            const role = roleMap[rawRole];
+            if (name.length < 2) {
+                return res.status(400).json({ error: `Row ${i + 1}: Name must be at least 2 characters.` });
+            }
+            if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+                return res.status(400).json({ error: `Row ${i + 1}: Invalid email address.` });
+            }
+            if (!role || !ASSIGNABLE_ROLES.includes(role)) {
+                return res.status(400).json({ error: `Row ${i + 1}: Invalid role.` });
+            }
+            if (seenEmails.has(email)) {
+                return res.status(400).json({ error: `Duplicate email in batch: ${email}` });
+            }
+            seenEmails.add(email);
+            cleaned.push({ name, email, role });
+        }
+
+        const results = [];
+        let createdCount = 0;
+        let skippedCount = 0;
+
+        for (const inv of cleaned) {
+            try {
+                let existing = null;
+                try {
+                    existing = await admin.auth().getUserByEmail(inv.email);
+                } catch (lookupErr) {
+                    if (lookupErr.code !== "auth/user-not-found") throw lookupErr;
+                }
+                if (existing) {
+                    skippedCount++;
+                    results.push({ email: inv.email, name: inv.name, role: inv.role, status: "already_exists" });
+                    continue;
+                }
+
+                const tempPassword = crypto.randomBytes(18).toString("base64url") + "A1!";
+                const user = await admin.auth().createUser({
+                    email: inv.email,
+                    displayName: inv.name,
+                    password: tempPassword,
+                    emailVerified: false
+                });
+                await admin.auth().setCustomUserClaims(user.uid, {
+                    role: inv.role,
+                    admin: inv.role === "admin" || inv.role === "superadmin"
+                });
+
+                let resetLink = null;
+                try {
+                    resetLink = await admin.auth().generatePasswordResetLink(inv.email);
+                } catch (linkErr) { /* optional if email action URL not configured */ }
+
+                await db.collection("admin_invitations").add({
+                    uid: user.uid,
+                    name: inv.name,
+                    email: inv.email,
+                    role: inv.role,
+                    status: "INVITED",
+                    invitedBy: req.user?.email || req.user?.uid || "superadmin",
+                    createdAt: admin.firestore.FieldValue.serverTimestamp()
+                }).catch(() => {});
+
+                createdCount++;
+                results.push({ email: inv.email, name: inv.name, role: inv.role, uid: user.uid, status: "created", hasResetLink: !!resetLink });
+            } catch (rowErr) {
+                skippedCount++;
+                results.push({ email: inv.email, name: inv.name, role: inv.role, status: "error", error: rowErr.message });
+            }
+        }
+
+        await logAdminAction(req, "BATCH_INVITE_ADMINS", { createdCount, skippedCount, emails: cleaned.map(x => x.email) });
+        return res.json({ success: true, createdCount, skippedCount, results });
+    } catch (err) {
+        return res.status(500).json({ error: err.message || "Batch invitation failed." });
+    }
+});
+
 app.post("/admin/users/create", requireAuth, requireRole("superadmin"), verifyCSRF, async (req, res) => {
     try {
         const { email, password, role } = req.body;
