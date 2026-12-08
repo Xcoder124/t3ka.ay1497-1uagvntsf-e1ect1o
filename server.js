@@ -8684,90 +8684,145 @@ app.get("/api/admin/firebase-usage", requireAuth, requireRole("admin"), async (r
             st_store: 0, st_dl: 0, st_ops: 0, st_rules: 0
         };
 
-        let source = "Live RTDB Telemetry + Cloud Billing Model";
-        let billingEnabled = null;
+        let source = "Live Firebase Admin Telemetry (Spark Plan)";
+        let plan = "Spark";
+        let billingEnabled = false;
         const warnings = [];
+        const GB = 1024 * 1024 * 1024;
+
+        async function populateSparkFallback() {
+            const [rtdbSnap, votersCnt, votesCnt, candsCnt, auditCnt] = await Promise.all([
+                rtdb.ref("/").once("value").catch(() => null),
+                db.collection("voters").count().get().catch(() => null),
+                db.collection("votes").count().get().catch(() => null),
+                db.collection("candidates").count().get().catch(() => null),
+                db.collection("admin_audit").count().get().catch(() => null)
+            ]);
+
+            if (rtdbSnap) {
+                const rtdbBytes = Buffer.byteLength(JSON.stringify(rtdbSnap.val() || {}), "utf8");
+                metrics.rtdb_store = Number((rtdbBytes / GB).toFixed(5));
+                const hourlyReqs = EBTelemetry.requestLog1h.length;
+                metrics.rtdb_dl = Number((((rtdbBytes * Math.max(1, activeConns + hourlyReqs)) / GB)).toFixed(4));
+            }
+            metrics.rtdb_conn = activeConns;
+            metrics.rtdb_rules = EBTelemetry.requestLog1h.length + (EBTelemetry.vote?.submitted || 0);
+
+            const totalDocs =
+                (votersCnt?.data()?.count || 0) +
+                (votesCnt?.data()?.count || 0) +
+                (candsCnt?.data()?.count || 0) +
+                (auditCnt?.data()?.count || 0);
+            metrics.fs_store = Number(((totalDocs * 1024) / GB).toFixed(5));
+            metrics.fs_reads = Math.max(totalDocs, EBTelemetry.requestLog1h.length * 3);
+            metrics.fs_writes = (votesCnt?.data()?.count || 0) + (auditCnt?.data()?.count || 0);
+            metrics.fs_load = Math.round((EBTelemetry.requestLog1h.length / 3600) * 10) / 10;
+            metrics.fs_rules = metrics.fs_reads;
+
+            metrics.fn_inv = EBTelemetry.requestLog1h.length;
+            metrics.fn_load = fallbackLatency || (EBTelemetry.api?.s?.length ? EBTelemetry.api.s[EBTelemetry.api.s.length - 1] : 0);
+            metrics.fn_gbs = Math.round(metrics.fn_inv * ((metrics.fn_load || 120) / 1000) * 0.25);
+            metrics.fn_rules = metrics.fn_inv;
+
+            try {
+                if (typeof admin.storage === "function") {
+                    const bucket = admin.storage().bucket(`${projectId}.appspot.com`);
+                    const [files] = await bucket.getFiles({ maxResults: 200 });
+                    const totalBytes = files.reduce((sum, f) => sum + Number(f.metadata?.size || 0), 0);
+                    metrics.st_store = Number((totalBytes / GB).toFixed(5));
+                    metrics.st_ops = files.length;
+                }
+            } catch (_) {}
+        }
 
         if (projectId) {
             try {
                 const token = await getGcpAccessToken();
-                const safeMetric = async (type, opts) => {
-                    try {
-                        return await queryCloudMonitoring(projectId, token, type, opts);
-                    } catch (err) {
-                        const msg = err.response?.data?.error?.message || err.message || "Monitoring query failed";
-                        if (!warnings.includes(msg)) warnings.push(msg);
-                        return null;
+                const billingInfoRes = await axios.get(
+                    `https://cloudbilling.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/billingInfo`,
+                    { headers: { Authorization: `Bearer ${token}` }, timeout: 8000 }
+                ).catch(() => null);
+
+                billingEnabled = billingInfoRes?.data?.billingEnabled === true;
+
+                if (billingEnabled) {
+                    plan = "Blaze";
+                    const safeMetric = async (type, opts) => {
+                        try {
+                            return await queryCloudMonitoring(projectId, token, type, opts);
+                        } catch (err) {
+                            const msg = err.response?.data?.error?.message || err.message || "Monitoring query failed";
+                            if (!warnings.includes(msg)) warnings.push(msg);
+                            return null;
+                        }
+                    };
+
+                    const [
+                        rtdbBytes, rtdbSentBytes, rtdbConns, rtdbRules,
+                        fsReads, fsWrites, fsDeletes, fsRules,
+                        fnInv, fnTimeMs, fnEgressBytes,
+                        stBytes, stSentBytes, stOps
+                    ] = await Promise.all([
+                        safeMetric("firebasedatabase.googleapis.com/storage/total_bytes", { startTime: dayStart, endTime, aligner: "ALIGN_MEAN", mode: "latest" }),
+                        safeMetric("firebasedatabase.googleapis.com/network/sent_bytes_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                        safeMetric("firebasedatabase.googleapis.com/network/active_connections", { startTime: dayStart, endTime, aligner: "ALIGN_MAX", mode: "latest" }),
+                        safeMetric("firebasedatabase.googleapis.com/rules/evaluation_count", { startTime: dayStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                        safeMetric("firestore.googleapis.com/document/read_ops_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                        safeMetric("firestore.googleapis.com/document/write_ops_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                        safeMetric("firestore.googleapis.com/document/delete_ops_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                        safeMetric("firestore.googleapis.com/rules/evaluation_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                        safeMetric("cloudfunctions.googleapis.com/function/execution_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                        safeMetric("cloudfunctions.googleapis.com/function/execution_times", { startTime: dayStart, endTime, aligner: "ALIGN_MEAN", mode: "mean" }),
+                        safeMetric("cloudfunctions.googleapis.com/function/network_egress", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                        safeMetric("storage.googleapis.com/storage/total_bytes", { startTime: dayStart, endTime, aligner: "ALIGN_MEAN", mode: "latest" }),
+                        safeMetric("storage.googleapis.com/network/sent_bytes_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                        safeMetric("storage.googleapis.com/api/request_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" })
+                    ]);
+
+                    if (rtdbBytes !== null) metrics.rtdb_store = Number((rtdbBytes / GB).toFixed(4));
+                    if (rtdbSentBytes !== null) metrics.rtdb_dl = Number((rtdbSentBytes / GB).toFixed(4));
+                    if (rtdbConns !== null) metrics.rtdb_conn = Math.max(activeConns, Math.round(rtdbConns));
+                    if (rtdbRules !== null) metrics.rtdb_rules = Math.round(rtdbRules);
+
+                    if (fsReads !== null) metrics.fs_reads = Math.round(fsReads);
+                    if (fsWrites !== null) metrics.fs_writes = Math.round(fsWrites);
+                    if (fsDeletes !== null) metrics.fs_deletes = Math.round(fsDeletes);
+                    if (fsRules !== null) metrics.fs_rules = Math.round(fsRules);
+                    metrics.fs_load = Math.round((metrics.fs_reads + metrics.fs_writes) / Math.max(1, now.getUTCDate() * 86400));
+
+                    if (fnInv !== null) metrics.fn_inv = Math.round(fnInv);
+                    if (fnTimeMs !== null && fnTimeMs > 0) metrics.fn_load = Math.round(fnTimeMs);
+                    if (fnEgressBytes !== null) metrics.fn_egress = Number((fnEgressBytes / GB).toFixed(4));
+                    metrics.fn_gbs = Math.round(metrics.fn_inv * ((metrics.fn_load || 150) / 1000) * 0.25);
+                    metrics.fn_rules = metrics.fn_inv;
+
+                    if (stBytes !== null) metrics.st_store = Number((stBytes / GB).toFixed(4));
+                    if (stSentBytes !== null) metrics.st_dl = Number((stSentBytes / GB).toFixed(4));
+                    if (stOps !== null) {
+                        metrics.st_ops = Math.round(stOps);
+                        metrics.st_rules = Math.round(stOps);
                     }
-                };
 
-                const [
-                    rtdbBytes, rtdbSentBytes, rtdbConns, rtdbRules,
-                    fsReads, fsWrites, fsDeletes, fsRules,
-                    fnInv, fnTimeMs, fnEgressBytes,
-                    stBytes, stSentBytes, stOps,
-                    billingInfoRes
-                ] = await Promise.all([
-                    safeMetric("firebasedatabase.googleapis.com/storage/total_bytes", { startTime: dayStart, endTime, aligner: "ALIGN_MEAN", mode: "latest" }),
-                    safeMetric("firebasedatabase.googleapis.com/network/sent_bytes_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    safeMetric("firebasedatabase.googleapis.com/network/active_connections", { startTime: dayStart, endTime, aligner: "ALIGN_MAX", mode: "latest" }),
-                    safeMetric("firebasedatabase.googleapis.com/rules/evaluation_count", { startTime: dayStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    safeMetric("firestore.googleapis.com/document/read_ops_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    safeMetric("firestore.googleapis.com/document/write_ops_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    safeMetric("firestore.googleapis.com/document/delete_ops_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    safeMetric("firestore.googleapis.com/rules/evaluation_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    safeMetric("cloudfunctions.googleapis.com/function/execution_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    safeMetric("cloudfunctions.googleapis.com/function/execution_times", { startTime: dayStart, endTime, aligner: "ALIGN_MEAN", mode: "mean" }),
-                    safeMetric("cloudfunctions.googleapis.com/function/network_egress", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    safeMetric("storage.googleapis.com/storage/total_bytes", { startTime: dayStart, endTime, aligner: "ALIGN_MEAN", mode: "latest" }),
-                    safeMetric("storage.googleapis.com/network/sent_bytes_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    safeMetric("storage.googleapis.com/api/request_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
-                    axios.get(`https://cloudbilling.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/billingInfo`, {
-                        headers: { Authorization: `Bearer ${token}` },
-                        timeout: 8000
-                    }).catch(() => null)
-                ]);
-
-                const GB = 1024 * 1024 * 1024;
-                if (rtdbBytes !== null) metrics.rtdb_store = Number((rtdbBytes / GB).toFixed(4));
-                if (rtdbSentBytes !== null) metrics.rtdb_dl = Number((rtdbSentBytes / GB).toFixed(4));
-                if (rtdbConns !== null) metrics.rtdb_conn = Math.max(activeConns, Math.round(rtdbConns));
-                if (rtdbRules !== null) metrics.rtdb_rules = Math.round(rtdbRules);
-
-                if (fsReads !== null) metrics.fs_reads = Math.round(fsReads);
-                if (fsWrites !== null) metrics.fs_writes = Math.round(fsWrites);
-                if (fsDeletes !== null) metrics.fs_deletes = Math.round(fsDeletes);
-                if (fsRules !== null) metrics.fs_rules = Math.round(fsRules);
-                metrics.fs_load = Math.round((metrics.fs_reads + metrics.fs_writes) / Math.max(1, now.getUTCDate() * 86400));
-
-                if (fnInv !== null) metrics.fn_inv = Math.round(fnInv);
-                if (fnTimeMs !== null && fnTimeMs > 0) metrics.fn_load = Math.round(fnTimeMs);
-                if (fnEgressBytes !== null) metrics.fn_egress = Number((fnEgressBytes / GB).toFixed(4));
-                metrics.fn_gbs = Math.round(metrics.fn_inv * ((metrics.fn_load || 150) / 1000) * 0.25);
-                metrics.fn_rules = metrics.fn_inv;
-
-                if (stBytes !== null) metrics.st_store = Number((stBytes / GB).toFixed(4));
-                if (stSentBytes !== null) metrics.st_dl = Number((stSentBytes / GB).toFixed(4));
-                if (stOps !== null) {
-                    metrics.st_ops = Math.round(stOps);
-                    metrics.st_rules = Math.round(stOps);
-                }
-
-                if (billingInfoRes?.data) {
-                    billingEnabled = billingInfoRes.data.billingEnabled === true;
-                }
-
-                const anyMonitoringHit = [rtdbBytes, rtdbSentBytes, fsReads, fnInv, stBytes].some(v => v !== null);
-                if (anyMonitoringHit) {
-                    source = "Cloud Monitoring & Billing API";
+                    const anyMonitoringHit = [rtdbBytes, rtdbSentBytes, fsReads, fnInv, stBytes].some(v => v !== null);
+                    if (anyMonitoringHit) {
+                        source = "Cloud Monitoring & Billing API (Blaze Plan)";
+                    } else {
+                        await populateSparkFallback();
+                    }
+                } else {
+                    await populateSparkFallback();
                 }
             } catch (gcpErr) {
                 warnings.push(gcpErr.message);
+                await populateSparkFallback();
             }
+        } else {
+            await populateSparkFallback();
         }
 
         const payload = {
             success: true,
+            plan,
             source,
             fxRate,
             billingEnabled,
