@@ -2054,27 +2054,60 @@ function decryptBackupPayload(jsonData) {
 
 async function createElectionBackup(db, include = "Everything") {
     const wantAll = include === "Everything" || !include;
-    const wantVoters = wantAll || include === "Voters only";
-    const wantCandidates = wantAll || include === "Candidates only";
+    const wantResultsAndShards = wantAll || include === "Results & Shards only";
+    const wantAudits = wantAll || include === "Admin Audits only";
 
-    const [votesSnap, votersSnap, candidatesSnap] = await Promise.all([
-        wantAll ? db.collection("votes").get() : Promise.resolve({ size: 0, docs: [] }),
-        wantVoters ? db.collection("voters").get() : Promise.resolve({ size: 0, docs: [] }),
-        wantCandidates ? db.collection("candidates").get() : Promise.resolve({ size: 0, docs: [] })
+    const empty = Promise.resolve({ size: 0, docs: [] });
+    const [
+        votesSnap,
+        shardsSnap,
+        candidatesSnap,
+        resultsSnap,
+        aggregatesSnap,
+        adminAuditSnap,
+        immutableAuditSnap
+    ] = await Promise.all([
+        wantResultsAndShards ? db.collection("votes").get() : empty,
+        wantResultsAndShards ? db.collection("_meta").get() : empty,
+        wantResultsAndShards ? db.collection("candidates").get() : empty,
+        wantResultsAndShards ? db.collection("results").get() : empty,
+        wantResultsAndShards ? db.collection("aggregates").get() : empty,
+        wantAudits ? db.collection("admin_audit").get() : empty,
+        wantAudits ? db.collection("immutable_audit").get() : empty
     ]);
 
+    // Data Privacy Act of 2012 (RA 10173): Voter records are intentionally excluded from 30-day immutable backups.
+    const votingReceipts = votesSnap.docs.map((d) => {
+        const row = { _docId: d.id, ...d.data() };
+        delete row.voterId;
+        delete row.lvn;
+        delete row.hashedLVN;
+        return row;
+    });
+
     const backup = {
-        schemaVersion: 2,
+        schemaVersion: 3,
+        privacyNotice: "Voters excluded per Data Privacy Act of 2012 (RA 10173)",
         include: include || "Everything",
         timestamp: new Date().toISOString(),
         totalVotes: votesSnap.size,
-        votes: votesSnap.docs.map(d => ({ _docId: d.id, ...d.data() })),
-        voters: votersSnap.docs.map(d => {
-            const row = { _docId: d.id, ...d.data() };
-            for (const f of BACKUP_STRIP_VOTER_FIELDS) delete row[f];
-            return row;
-        }),
-        candidates: candidatesSnap.docs.map(d => ({ _docId: d.id, ...d.data() }))
+        votes: votingReceipts,
+        votingReceipts: votingReceipts.map((v) => ({
+            _docId: v._docId,
+            receipt: v.receipt || null,
+            shardId: v.shardId || null,
+            sequence: v.sequence ?? null,
+            hash: v.hash || null,
+            prevHash: v.prevHash || null,
+            type: v.type || "VOTE",
+            timestamp: v.timestamp || v.createdAt || null
+        })),
+        shards: shardsSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        candidates: candidatesSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        results: resultsSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        aggregates: aggregatesSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        adminAudits: adminAuditSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        immutableAudits: immutableAuditSnap.docs.map((d) => ({ _docId: d.id, ...d.data() }))
     };
 
     const json = encryptBackupPayload(JSON.stringify(backup));
@@ -6338,7 +6371,7 @@ app.post("/admin/backups", requireAuth, requireRole("admin"), verifyCSRF, async 
             return res.status(400).json({ error: "Cloudflare R2 is not configured. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_BUCKET_NAME in your server environment." });
         }
         const name = sanitizeInput(req.body?.name || "").trim() || `election-backup-${new Date().toISOString().slice(0, 10)}`;
-        const allowedIncludes = ["Everything", "Voters only", "Candidates only"];
+        const allowedIncludes = ["Everything", "Results & Shards only", "Admin Audits only"];
         const include = allowedIncludes.includes(req.body?.include) ? req.body.include : "Everything";
 
         const { json, hash } = await createElectionBackup(db, include);
