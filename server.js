@@ -6100,10 +6100,52 @@ app.post("/admin/users/delete", requireAuth, requireRole("superadmin"), verifyCS
 });
 
 // --- ROOM ADVISERS / CLASSROOMS ---
+function normalizeClassroomKey(grade, section) {
+    const g = String(grade || "").replace(/^grade\s*/i, "").trim().toLowerCase();
+    const s = String(section || "").trim().toLowerCase();
+    return `${g}|${s}`;
+}
+
+async function computeClassroomStatsMap() {
+    if (VotersStaticCache.data.length === 0) {
+        while (VotersStaticCache.isLoading) {
+            await new Promise(r => setTimeout(r, 25));
+        }
+        if (VotersStaticCache.data.length === 0) {
+            await loadVotersStaticCache();
+        }
+    }
+    const stats = Object.create(null);
+    for (const v of VotersStaticCache.data) {
+        const key = normalizeClassroomKey(v.grade, v.section);
+        if (!stats[key]) stats[key] = { students: 0, voted: 0 };
+        stats[key].students += 1;
+        const s = LiveVoterStatus[v.id] || {};
+        if (s.hasVoted === true || v.hasVoted === true) {
+            stats[key].voted += 1;
+        }
+    }
+    return stats;
+}
+
 app.get("/admin/advisers", requireAuth, requireRole("admin"), async (req, res) => {
     try {
-        const snap = await db.collection("room_advisers").get();
-        const advisers = snap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+        const [snap, statsMap] = await Promise.all([
+            db.collection("room_advisers").get(),
+            computeClassroomStatsMap()
+        ]);
+        const advisers = snap.docs.map((doc) => {
+            const d = doc.data() || {};
+            const st = statsMap[normalizeClassroomKey(d.grade, d.section)] || { students: 0, voted: 0 };
+            return {
+                id: doc.id,
+                name: d.name || "",
+                grade: d.grade || "",
+                section: d.section || "",
+                students: st.students,
+                status: st.voted > 0 ? "ACTIVE" : "INACTIVE"
+            };
+        });
         advisers.sort((a, b) => String(a.grade || "").localeCompare(String(b.grade || "")) || String(a.section || "").localeCompare(String(b.section || "")) || String(a.name || "").localeCompare(String(b.name || "")));
         res.json({ advisers });
     } catch (err) {
@@ -6116,25 +6158,26 @@ app.post("/admin/advisers", requireAuth, requireRole("admin"), verifyCSRF, async
         const name = sanitizeInput(req.body?.name || "").trim();
         const grade = sanitizeInput(req.body?.grade || "").trim();
         const section = sanitizeInput(req.body?.section || "").trim();
-        const students = Math.max(0, parseInt(req.body?.students, 10) || 0);
-        const status = req.body?.status === "Pending" ? "Pending" : "Active";
 
         if (!name || !grade || !section) {
-            return res.status(400).json({ error: "Adviser name, grade level, and section handled are required." });
+            return res.status(400).json({ error: "Room adviser name, grade level, and section handled are required." });
         }
 
         const record = {
             name,
             grade,
             section,
-            students,
-            status,
             createdBy: req.user?.email || req.user?.uid || "admin",
             createdAt: admin.firestore.FieldValue.serverTimestamp()
         };
-        const ref = await db.collection("room_advisers").add(record);
+        const [ref, statsMap] = await Promise.all([
+            db.collection("room_advisers").add(record),
+            computeClassroomStatsMap()
+        ]);
+        const st = statsMap[normalizeClassroomKey(grade, section)] || { students: 0, voted: 0 };
+        const status = st.voted > 0 ? "ACTIVE" : "INACTIVE";
         await logAdminAction(req, "REGISTER_CLASSROOM_ADVISER", { id: ref.id, name, grade, section });
-        res.status(201).json({ success: true, adviser: { id: ref.id, name, grade, section, students, status } });
+        res.status(201).json({ success: true, adviser: { id: ref.id, name, grade, section, students: st.students, status } });
     } catch (err) {
         res.status(500).json({ error: err.message || "Failed to register classroom." });
     }
