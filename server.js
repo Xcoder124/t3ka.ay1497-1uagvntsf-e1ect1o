@@ -8822,6 +8822,7 @@ app.get("/api/admin/firebase-usage", requireAuth, requireRole("admin"), async (r
 
         const payload = {
             success: true,
+            projectId: projectId || null,
             plan,
             source,
             fxRate,
