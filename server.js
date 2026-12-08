@@ -5731,6 +5731,109 @@ app.post("/submit-review", submitReviewLimiter, submissionLimiter, requireAuth, 
     }
 });
 
+// --- ONE-TIME ADMIN INVITATION AUTHORIZATION ---
+app.get("/invite/verify", async (req, res) => {
+    try {
+        const rawToken = String(req.query?.token || "").trim();
+        if (!rawToken || rawToken.length < 32) {
+            return res.status(400).json({ valid: false, code: "INVALID_TOKEN", error: "Missing or malformed invitation token." });
+        }
+        const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
+        const snap = await db.collection("admin_invitations").doc(tokenHash).get();
+        if (!snap.exists) {
+            return res.status(404).json({ valid: false, code: "NOT_FOUND", error: "This invitation link is invalid or does not exist." });
+        }
+        const data = snap.data() || {};
+        if (data.used === true || data.status === "ACCEPTED") {
+            return res.status(410).json({ valid: false, code: "ALREADY_USED", error: "This one-time invitation link has already been used." });
+        }
+        const expMs = data.expiresAt?.toDate ? data.expiresAt.toDate().getTime() : new Date(data.expiresAt || 0).getTime();
+        if (!expMs || Date.now() > expMs) {
+            return res.status(410).json({ valid: false, code: "EXPIRED", error: "This invitation link has expired. Ask a Super Admin to send a new invitation." });
+        }
+        res.set("Cache-Control", "no-store");
+        return res.json({
+            valid: true,
+            name: data.name || "",
+            email: data.email || "",
+            role: data.role || "admin",
+            schoolName: data.schoolName || "",
+            organization: data.organization || "",
+            expiresAt: new Date(expMs).toISOString()
+        });
+    } catch (err) {
+        return res.status(500).json({ valid: false, error: "Unable to verify invitation token." });
+    }
+});
+
+app.post("/invite/accept", async (req, res) => {
+    try {
+        const rawToken = String(req.body?.token || "").trim();
+        const password = String(req.body?.password || "");
+        const captchaToken = String(req.body?.captchaToken || "").trim();
+        if (!rawToken || rawToken.length < 32) {
+            return res.status(400).json({ error: "Missing or malformed invitation token." });
+        }
+        if (password.length < 8) {
+            return res.status(400).json({ error: "Password must be at least 8 characters long." });
+        }
+        if (!captchaToken || !(await verifyCaptcha(captchaToken))) {
+            return res.status(400).json({ error: "Please complete the Cloudflare verification challenge." });
+        }
+        const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
+        const invRef = db.collection("admin_invitations").doc(tokenHash);
+
+        let invData = null;
+        await db.runTransaction(async (tx) => {
+            const snap = await tx.get(invRef);
+            if (!snap.exists) {
+                const e = new Error("This invitation link is invalid.");
+                e.statusCode = 404; throw e;
+            }
+            const d = snap.data() || {};
+            if (d.used === true || d.status === "ACCEPTED") {
+                const e = new Error("This one-time invitation link has already been used.");
+                e.statusCode = 410; throw e;
+            }
+            const expMs = d.expiresAt?.toDate ? d.expiresAt.toDate().getTime() : new Date(d.expiresAt || 0).getTime();
+            if (!expMs || Date.now() > expMs) {
+                const e = new Error("This invitation link has expired.");
+                e.statusCode = 410; throw e;
+            }
+            invData = d;
+            tx.update(invRef, {
+                used: true,
+                status: "ACCEPTED",
+                usedAt: admin.firestore.FieldValue.serverTimestamp(),
+                usedIp: req.ip || null
+            });
+        });
+
+        await admin.auth().updateUser(invData.uid, {
+            password,
+            emailVerified: true,
+            displayName: invData.name || undefined
+        });
+        await admin.auth().setCustomUserClaims(invData.uid, {
+            role: invData.role || "admin",
+            admin: invData.role === "admin" || invData.role === "superadmin"
+        });
+
+        await db.collection("admin_audit").add({
+            action: "ACCEPT_ADMIN_INVITE",
+            adminId: invData.uid,
+            adminEmail: invData.email || null,
+            newValue: { role: invData.role, email: invData.email },
+            ip: req.ip || null,
+            createdAt: admin.firestore.FieldValue.serverTimestamp()
+        }).catch(() => {});
+
+        return res.json({ success: true, email: invData.email, role: invData.role });
+    } catch (err) {
+        return res.status(err.statusCode || 500).json({ error: err.message || "Failed to activate administrator account." });
+    }
+});
+
 // --- ADMIN ROUTES ---
 app.get("/admin/users", requireAuth, requireRole("admin"), async (req, res) => {
     try {
@@ -5820,23 +5923,31 @@ app.post("/admin/users/invite-batch", requireAuth, requireRole("superadmin"), ve
                     admin: inv.role === "admin" || inv.role === "superadmin"
                 });
 
-                let resetLink = null;
-                try {
-                    resetLink = await admin.auth().generatePasswordResetLink(inv.email);
-                } catch (linkErr) { /* optional if email action URL not configured */ }
+                const rawToken = crypto.randomBytes(32).toString("hex");
+                const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
+                const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+                let instInfo = {};
+                try { instInfo = await getInstitutionProfile(false); } catch (e) {}
+                const origin = req.headers.origin || `${req.protocol}://${req.get("host")}`;
+                const inviteUrl = `${origin}/accept-invite.html?token=${encodeURIComponent(rawToken)}`;
 
-                await db.collection("admin_invitations").add({
+                await db.collection("admin_invitations").doc(tokenHash).set({
                     uid: user.uid,
                     name: inv.name,
                     email: inv.email,
                     role: inv.role,
-                    status: "INVITED",
+                    schoolName: instInfo?.profile?.schoolName || "",
+                    organization: instInfo?.profile?.orgName || "",
+                    tokenHash,
+                    status: "PENDING",
+                    used: false,
+                    expiresAt,
                     invitedBy: req.user?.email || req.user?.uid || "superadmin",
                     createdAt: admin.firestore.FieldValue.serverTimestamp()
-                }).catch(() => {});
+                });
 
                 createdCount++;
-                results.push({ email: inv.email, name: inv.name, role: inv.role, uid: user.uid, status: "created", hasResetLink: !!resetLink });
+                results.push({ email: inv.email, name: inv.name, role: inv.role, uid: user.uid, status: "created", inviteUrl, expiresAt: expiresAt.toISOString() });
             } catch (rowErr) {
                 skippedCount++;
                 results.push({ email: inv.email, name: inv.name, role: inv.role, status: "error", error: rowErr.message });
