@@ -4468,26 +4468,39 @@ app.get("/candidates", async (req, res) => {
         let candidateMap = GlobalCache.candidates;
 
         if (!candidateMap || Object.keys(candidateMap).length === 0) {
-            const success = await refreshLocalCandidates();
-            candidateMap = GlobalCache.candidates;
-
-            if (!success || !candidateMap || Object.keys(candidateMap).length === 0) {
-                return res.status(503).json({ error: "Candidate data unavailable" });
-            }
+            await refreshLocalCandidates();
+            candidateMap = GlobalCache.candidates || {};
         }
 
-        const safeCandidates = Object.entries(candidateMap).map(([position, options]) => ({
-            position,
-            options: (options || []).map(c => ({
-                name: c.name || "",
-                party: c.party || "",
-                image: c.img || "",
-                hash: c.hash || hashCandidateId(c.id) // fallback if not precomputed
-            }))
-        }));
+        const showAll = req.query?.all === "1";
+        let activeOrg = String(req.query?.organization || "").trim();
+        if (!showAll && !activeOrg) {
+            try {
+                const inst = await getInstitutionProfile(false);
+                activeOrg = String(inst?.profile?.orgName || "").trim();
+            } catch (e) { /* ignore */ }
+        }
+        const activeOrgLower = activeOrg.toLowerCase();
+
+        const safeCandidates = Object.entries(candidateMap).map(([position, options]) => {
+            const filtered = (options || []).filter(c => {
+                if (showAll || !activeOrgLower) return true;
+                const cOrg = String(c.organization || "").trim().toLowerCase();
+                return cOrg === activeOrgLower;
+            });
+            return {
+                position,
+                options: filtered.map(c => ({
+                    name: c.name || "",
+                    party: c.party || "",
+                    organization: c.organization || "",
+                    image: c.img || "",
+                    hash: c.hash || hashCandidateId(c.id)
+                }))
+            };
+        }).filter(p => p.options.length > 0);
 
         res.set("Cache-Control", "no-store");
-
         return res.json(safeCandidates);
 
     } catch (err) {
@@ -6738,6 +6751,46 @@ app.post("/admin/retally", async (req, res) => {
     }
 });
 
+app.get("/admin/candidates", async (req, res) => {
+    try {
+        const raw = await fetchRawCandidatesFromSource();
+        if (!GlobalCache.candidates || Object.keys(GlobalCache.candidates).length === 0) {
+            await refreshLocalCandidates();
+        }
+        const pubMap = GlobalCache.candidates || {};
+        const pubIdSet = new Set();
+        Object.values(pubMap).forEach(opts => {
+            (opts || []).forEach(c => {
+                if (c && c.id) pubIdSet.add(String(c.id));
+            });
+        });
+
+        const published = [];
+        const unpublished = [];
+        Object.entries(raw || {}).forEach(([position, options]) => {
+            (options || []).forEach(c => {
+                const isPub = !!(c && c.id && pubIdSet.has(String(c.id)));
+                const item = {
+                    id: c.id || "",
+                    position,
+                    name: c.name || "",
+                    party: c.party || "Independent",
+                    organization: c.organization || "",
+                    img: c.img || "none",
+                    hash: c.hash || (c.id ? hashCandidateId(c.id) : ""),
+                    isPublished: isPub
+                };
+                if (isPub) published.push(item);
+                else unpublished.push(item);
+            });
+        });
+
+        return res.json({ success: true, published, unpublished });
+    } catch (e) {
+        return res.status(500).json({ error: "Failed to load admin candidates." });
+    }
+});
+
 app.post("/admin/publish/candidates", async (req, res) => {
     try {
         if (liveSystemStatus.isLive === true && req.body?.allowWhileLive !== true) {
@@ -6798,11 +6851,13 @@ app.get("/admin/status", (req, res) => {
 
 app.post("/admin/add-party", async (req, res) => {
     const rawCandidates = req.body.candidates || [];
+    const fallbackOrg = sanitizeInput(req.body.organization || '');
     const candidates = rawCandidates.map(c => ({
         position: sanitizeInput(c.position || ''),
         id: sanitizeInput(c.id || ''),
         name: sanitizeInput(c.name || ''),
         party: sanitizeInput(c.party || ''),
+        organization: sanitizeInput(c.organization || fallbackOrg || ''),
         img: c.img || "none"
     }));
     try {
@@ -6821,11 +6876,15 @@ app.post("/admin/add-party", async (req, res) => {
                 if (!snap.exists) return;
                 const list = snap.data().options || [];
                 list.forEach(c => {
+                    const orgKey = c && c.organization ? String(c.organization).toUpperCase().trim() : "";
                     const name = c && c.name ? String(c.name).toUpperCase().trim() : "";
                     const party = c && c.party ? String(c.party).toUpperCase().trim() : "";
                     const id = c && c.id ? String(c.id) : "";
-                    if (name) globalNames.add(name);
-                    if (party) partyCounts[posId][party] = (partyCounts[posId][party] || 0) + 1;
+                    if (name) globalNames.add(orgKey + "::" + name);
+                    if (party) {
+                        const pk = orgKey + "::" + party;
+                        partyCounts[posId][pk] = (partyCounts[posId][pk] || 0) + 1;
+                    }
                     if (id) idByPosition[posId].add(id);
                 });
             });
@@ -6834,23 +6893,27 @@ app.post("/admin/add-party", async (req, res) => {
                 if (!c || !c.position || !c.id || !c.name) continue;
                 const pos = String(c.position).trim();
                 const idStr = String(c.id).trim();
+                const orgStr = String(c.organization || "").trim();
+                const orgKey = orgStr.toUpperCase();
                 const nameUpper = String(c.name).toUpperCase().trim();
                 const partyUpper = String(c.party || "").toUpperCase().trim();
                 if (!ALL_POSITIONS.includes(pos)) throw new Error(`Invalid position '${pos}'.`);
                 if (!partyUpper) throw new Error(`Missing party name for ${pos}.`);
                 if (idByPosition[pos].has(idStr)) throw new Error(`Candidate ID '${idStr}' already exists for ${pos}.`);
-                if (globalNames.has(nameUpper)) throw new Error(`ERROR: '${c.name}' is already a candidate.`);
+                if (globalNames.has(orgKey + "::" + nameUpper)) throw new Error(`ERROR: '${c.name}' is already a candidate${orgStr ? ' in ' + orgStr : ''}.`);
                 const limitPerParty = MULTI_POSITIONS.includes(pos) ? 2 : 1;
-                const currentCount = partyCounts[pos][partyUpper] || 0;
-                if (currentCount >= limitPerParty) throw new Error(`Party '${c.party}' already has ${limitPerParty} candidate(s) for ${pos}.`);
-                globalNames.add(nameUpper);
-                partyCounts[pos][partyUpper] = currentCount + 1;
+                const pk = orgKey + "::" + partyUpper;
+                const currentCount = partyCounts[pos][pk] || 0;
+                if (currentCount >= limitPerParty) throw new Error(`Party '${c.party}' already has ${limitPerParty} candidate(s) for ${pos}${orgStr ? ' in ' + orgStr : ''}.`);
+                globalNames.add(orgKey + "::" + nameUpper);
+                partyCounts[pos][pk] = currentCount + 1;
                 idByPosition[pos].add(idStr);
                 if (!groupedData[pos]) groupedData[pos] = [];
                 groupedData[pos].push({
                     id: idStr,
                     name: nameUpper,
                     party: partyUpper,
+                    organization: orgStr,
                     img: c.img || "none",
                 });
             }
