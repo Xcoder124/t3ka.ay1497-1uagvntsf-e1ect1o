@@ -2052,31 +2052,36 @@ function decryptBackupPayload(jsonData) {
     return JSON.parse(decrypted);
 }
 
-async function createElectionBackup(db, include = "Everything") {
-    const wantAll = include === "Everything" || !include;
-    const wantResultsAndShards = wantAll || include === "Results & Shards only";
-    const wantAudits = wantAll || include === "Admin Audits only";
-
-    const empty = Promise.resolve({ size: 0, docs: [] });
+async function createElectionBackup(db) {
     const [
         votesSnap,
         shardsSnap,
         candidatesSnap,
         resultsSnap,
         aggregatesSnap,
+        appConfigSnap,
         adminAuditSnap,
-        immutableAuditSnap
+        immutableAuditSnap,
+        securityLogsSnap,
+        alertLogsSnap,
+        systemAlertsSnap,
+        settingsSnap
     ] = await Promise.all([
-        wantResultsAndShards ? db.collection("votes").get() : empty,
-        wantResultsAndShards ? db.collection("_meta").get() : empty,
-        wantResultsAndShards ? db.collection("candidates").get() : empty,
-        wantResultsAndShards ? db.collection("results").get() : empty,
-        wantResultsAndShards ? db.collection("aggregates").get() : empty,
-        wantAudits ? db.collection("admin_audit").get() : empty,
-        wantAudits ? db.collection("immutable_audit").get() : empty
+        db.collection("votes").get(),
+        db.collection("_meta").get(),
+        db.collection("candidates").get(),
+        db.collection("results").get(),
+        db.collection("aggregates").get(),
+        db.collection("app_config").get(),
+        db.collection("admin_audit").get(),
+        db.collection("immutable_audit").get(),
+        db.collection("security_logs").get(),
+        db.collection("alert_logs").get(),
+        db.collection("system_alerts").get(),
+        db.collection("settings").get()
     ]);
 
-    // Data Privacy Act of 2012 (RA 10173): Voter records are intentionally excluded from 30-day immutable backups.
+    // Data Privacy Act of 2012 (RA 10173): Voter records are intentionally excluded from 30-day backups.
     const votingReceipts = votesSnap.docs.map((d) => {
         const row = { _docId: d.id, ...d.data() };
         delete row.voterId;
@@ -2085,10 +2090,28 @@ async function createElectionBackup(db, include = "Everything") {
         return row;
     });
 
+    const telemetrySnapshot = {
+        capturedAt: new Date().toISOString(),
+        liveSystemStatus: typeof liveSystemStatus !== "undefined" ? liveSystemStatus : null,
+        telemetry: typeof telemetry !== "undefined" ? telemetry : null,
+        processMemory: process.memoryUsage(),
+        uptimeSeconds: process.uptime(),
+        databaseEstimations: {
+            votesCount: votesSnap.size,
+            shardsCount: shardsSnap.size,
+            candidatesCount: candidatesSnap.size,
+            adminAuditsCount: adminAuditSnap.size,
+            immutableAuditsCount: immutableAuditSnap.size,
+            securityLogsCount: securityLogsSnap.size,
+            alertLogsCount: alertLogsSnap.size,
+            systemAlertsCount: systemAlertsSnap.size
+        }
+    };
+
     const backup = {
-        schemaVersion: 3,
+        schemaVersion: 4,
         privacyNotice: "Voters excluded per Data Privacy Act of 2012 (RA 10173)",
-        include: include || "Everything",
+        retentionDays: 30,
         timestamp: new Date().toISOString(),
         totalVotes: votesSnap.size,
         votes: votingReceipts,
@@ -2106,8 +2129,14 @@ async function createElectionBackup(db, include = "Everything") {
         candidates: candidatesSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
         results: resultsSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
         aggregates: aggregatesSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        appConfig: appConfigSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
         adminAudits: adminAuditSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
-        immutableAudits: immutableAuditSnap.docs.map((d) => ({ _docId: d.id, ...d.data() }))
+        immutableAudits: immutableAuditSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        securityLogs: securityLogsSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        alertLogs: alertLogsSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        systemAlerts: systemAlertsSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        settings: settingsSnap.docs.map((d) => ({ _docId: d.id, ...d.data() })),
+        telemetryAndCosting: telemetrySnapshot
     };
 
     const json = encryptBackupPayload(JSON.stringify(backup));
@@ -6371,12 +6400,12 @@ app.post("/admin/backups", requireAuth, requireRole("admin"), verifyCSRF, async 
             return res.status(400).json({ error: "Cloudflare R2 is not configured. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_BUCKET_NAME in your server environment." });
         }
         const name = sanitizeInput(req.body?.name || "").trim() || `election-backup-${new Date().toISOString().slice(0, 10)}`;
-        const allowedIncludes = ["Everything", "Results & Shards only", "Admin Audits only"];
-        const include = allowedIncludes.includes(req.body?.include) ? req.body.include : "Everything";
+        const include = "Full Investigative Snapshot";
 
-        const { json, hash } = await createElectionBackup(db, include);
+        const { json, hash } = await createElectionBackup(db);
         const r2Res = await uploadToR2(json, hash, { name, include });
         const createdAtMs = Date.now();
+        const expiresAtMs = createdAtMs + (30 * 24 * 60 * 60 * 1000);
 
         const docRef = await db.collection("backup_history").add({
             name,
@@ -6386,7 +6415,8 @@ app.post("/admin/backups", requireAuth, requireRole("admin"), verifyCSRF, async 
             hash: r2Res.hash,
             sizeBytes: r2Res.sizeBytes,
             immutable: true,
-            retainUntil: r2Res.retainUntil || null,
+            retainUntil: r2Res.retainUntil || new Date(expiresAtMs).toISOString(),
+            expiresAtMs,
             createdBy: req.user?.email || req.user?.uid || "admin",
             createdAt: admin.firestore.FieldValue.serverTimestamp(),
             createdAtMs
@@ -6395,7 +6425,7 @@ app.post("/admin/backups", requireAuth, requireRole("admin"), verifyCSRF, async 
         await logAdminAction(req, "CREATE_IMMUTABLE_BACKUP", { id: docRef.id, name, include, key: r2Res.key, hash: r2Res.hash });
         res.status(201).json({
             success: true,
-            backup: { id: docRef.id, name, include, provider: "cloudflare-r2", key: r2Res.key, hash: r2Res.hash, sizeBytes: r2Res.sizeBytes, immutable: true, retainUntil: r2Res.retainUntil, createdAtMs }
+            backup: { id: docRef.id, name, include, provider: "cloudflare-r2", key: r2Res.key, hash: r2Res.hash, sizeBytes: r2Res.sizeBytes, immutable: true, retainUntil: r2Res.retainUntil || new Date(expiresAtMs).toISOString(), expiresAtMs, createdAtMs }
         });
     } catch (err) {
         res.status(500).json({ error: err.message || "Failed to create immutable R2 backup." });
