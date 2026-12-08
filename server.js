@@ -654,10 +654,7 @@ async function saveInstitutionProfile(body, req) {
             const err = new Error("Enter a valid contact email address.");
             err.code = "VALIDATION_ERROR"; throw err;
         }
-        if (!authorized) {
-            const err = new Error("Administrator authorization must be confirmed.");
-            err.code = "VALIDATION_ERROR"; throw err;
-        }
+
     }
 
     const checkHex = (val, label, fb) => {
