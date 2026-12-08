@@ -3725,6 +3725,10 @@ function requireRole(role) {
                              (role === "admin" && (userRole === "superadmin" || req.user?.admin === true)) ||
                              (role === "portal_staff" && portalRoles.includes(userRole));
 
+        if (req.user?.roleExpiresAt && Date.now() > Number(req.user.roleExpiresAt)) {
+            return res.status(403).json({ error: "Administrator access has expired." });
+        }
+
         if (!req.user || !hasPermission) {
             logSecurityEvent("UNAUTHORIZED_ACCESS", req, { 
                 requiredRole: role, 
@@ -5760,6 +5764,11 @@ function formatRoleLabel(role) {
 }
 
 // --- ONE-TIME ADMIN INVITATION AUTHORIZATION ---
+app.get("/invite/accept", (req, res) => {
+    const t = String(req.query?.token || "").trim();
+    return res.redirect("/accept-invite.html" + (t ? "?token=" + encodeURIComponent(t) : ""));
+});
+
 app.get("/invite/verify", async (req, res) => {
     try {
         const rawToken = String(req.query?.token || "").trim();
@@ -5855,12 +5864,14 @@ app.post("/invite/accept", async (req, res) => {
             });
         }
 
+        const roleExpiresAt = Date.now() + 365 * 24 * 60 * 60 * 1000;
         await admin.auth().setCustomUserClaims(userRecord.uid, {
             role: invData.role || "admin",
-            admin: invData.role === "admin" || invData.role === "superadmin"
+            admin: invData.role === "admin" || invData.role === "superadmin",
+            roleExpiresAt
         });
 
-        await invRef.set({ uid: userRecord.uid }, { merge: true }).catch(() => {});
+        await invRef.set({ uid: userRecord.uid, roleExpiresAt: new Date(roleExpiresAt) }, { merge: true }).catch(() => {});
 
         const origin = req.headers.origin || `${req.protocol}://${req.get("host")}`;
         let emailResult = { sent: false };
@@ -5974,7 +5985,7 @@ app.post("/admin/users/invite-batch", requireAuth, requireRole("superadmin"), ve
 
                 const rawToken = crypto.randomBytes(32).toString("hex");
                 const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
-                const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+                const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
                 let instInfo = {};
                 try { instInfo = await getInstitutionProfile(false); } catch (e) {}
                 const origin = req.headers.origin || `${req.protocol}://${req.get("host")}`;
@@ -5997,16 +6008,18 @@ app.post("/admin/users/invite-batch", requireAuth, requireRole("superadmin"), ve
 
                 let emailSent = false;
                 try {
+                    const curYear = String(new Date().getFullYear());
+                    const orgLabel = instInfo?.profile?.orgName || instInfo?.profile?.schoolName || "E-Boto";
                     const mailRes = await sendEmailViaEmailJS({
+                        year: curYear,
+                        fullName: inv.name,
+                        email: inv.email,
                         to_email: inv.email,
-                        to_name: inv.name,
-                        assigned_role: formatRoleLabel(inv.role),
-                        organization: instInfo?.profile?.orgName || "",
-                        school_name: instInfo?.profile?.schoolName || "",
-                        invite_url: inviteUrl,
-                        invitation_token: rawToken,
-                        expires_in: "24 hours",
-                        subject: "You've been invited to join E-Boto"
+                        role: formatRoleLabel(inv.role),
+                        organization: orgLabel,
+                        expiration_timer: "30 minutes from the time this email was sent",
+                        INVITATION_TOKEN: rawToken,
+                        invite_url: inviteUrl
                     }, process.env.EMAILJS_INVITE_TEMPLATE_ID || process.env.EMAILJS_TEMPLATE_ID);
                     emailSent = mailRes.sent === true;
                 } catch (mailErr) {
