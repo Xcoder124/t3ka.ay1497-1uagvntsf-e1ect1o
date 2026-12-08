@@ -8654,6 +8654,9 @@ app.get("/api/admin/firebase-usage", requireAuth, requireRole("admin"), async (r
     try {
         const forceRefresh = req.query?.refresh === "1";
         const nowMs = Date.now();
+        if (forceRefresh) {
+            _gcpAccessTokenCache = { token: null, expiresAt: 0 };
+        }
         if (!forceRefresh && _firebaseUsageCache.data && (nowMs - _firebaseUsageCache.updatedAt) < 60_000) {
             res.set("Cache-Control", "no-store");
             return res.json(_firebaseUsageCache.data);
@@ -8692,9 +8695,8 @@ app.get("/api/admin/firebase-usage", requireAuth, requireRole("admin"), async (r
                     try {
                         return await queryCloudMonitoring(projectId, token, type, opts);
                     } catch (err) {
-                        if (err.response?.status === 403 && !warnings.includes("Grant roles/monitoring.viewer to service account")) {
-                            warnings.push("Grant roles/monitoring.viewer to service account");
-                        }
+                        const msg = err.response?.data?.error?.message || err.message || "Monitoring query failed";
+                        if (!warnings.includes(msg)) warnings.push(msg);
                         return null;
                     }
                 };
