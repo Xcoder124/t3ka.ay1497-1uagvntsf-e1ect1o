@@ -6099,7 +6099,7 @@ app.post("/admin/users/delete", requireAuth, requireRole("superadmin"), verifyCS
     }
 });
 
-// --- ROOM ADVISERS & GRADE LEVEL SECTIONS ---
+// --- ROOM ADVISERS / CLASSROOMS ---
 app.get("/admin/advisers", requireAuth, requireRole("admin"), async (req, res) => {
     try {
         const snap = await db.collection("room_advisers").get();
@@ -6114,7 +6114,6 @@ app.get("/admin/advisers", requireAuth, requireRole("admin"), async (req, res) =
 app.post("/admin/advisers", requireAuth, requireRole("admin"), verifyCSRF, async (req, res) => {
     try {
         const name = sanitizeInput(req.body?.name || "").trim();
-        const email = sanitizeInput(req.body?.email || "").trim().toLowerCase();
         const grade = sanitizeInput(req.body?.grade || "").trim();
         const section = sanitizeInput(req.body?.section || "").trim();
         const students = Math.max(0, parseInt(req.body?.students, 10) || 0);
@@ -6126,7 +6125,6 @@ app.post("/admin/advisers", requireAuth, requireRole("admin"), verifyCSRF, async
 
         const record = {
             name,
-            email,
             grade,
             section,
             students,
@@ -6135,10 +6133,10 @@ app.post("/admin/advisers", requireAuth, requireRole("admin"), verifyCSRF, async
             createdAt: admin.firestore.FieldValue.serverTimestamp()
         };
         const ref = await db.collection("room_advisers").add(record);
-        await logAdminAction(req, "REGISTER_ROOM_ADVISER", { id: ref.id, name, grade, section });
-        res.status(201).json({ success: true, adviser: { id: ref.id, name, email, grade, section, students, status } });
+        await logAdminAction(req, "REGISTER_CLASSROOM_ADVISER", { id: ref.id, name, grade, section });
+        res.status(201).json({ success: true, adviser: { id: ref.id, name, grade, section, students, status } });
     } catch (err) {
-        res.status(500).json({ error: err.message || "Failed to register room adviser." });
+        res.status(500).json({ error: err.message || "Failed to register classroom." });
     }
 });
 
@@ -6147,67 +6145,10 @@ app.delete("/admin/advisers/:id", requireAuth, requireRole("admin"), verifyCSRF,
         const id = sanitizeInput(req.params.id || "").trim();
         if (!id) return res.status(400).json({ error: "Adviser ID is required." });
         await db.collection("room_advisers").doc(id).delete();
-        await logAdminAction(req, "DELETE_ROOM_ADVISER", { id });
+        await logAdminAction(req, "DELETE_CLASSROOM_ADVISER", { id });
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message || "Failed to delete room adviser." });
-    }
-});
-
-app.get("/admin/sections", requireAuth, requireRole("admin"), async (req, res) => {
-    try {
-        const snap = await db.collection("grade_sections").get();
-        const sections = snap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
-        sections.sort((a, b) => String(a.grade || "").localeCompare(String(b.grade || "")) || String(a.section || "").localeCompare(String(b.section || "")));
-        res.json({ sections });
-    } catch (err) {
-        res.status(500).json({ error: err.message || "Failed to load grade level sections." });
-    }
-});
-
-app.post("/admin/sections", requireAuth, requireRole("admin"), verifyCSRF, async (req, res) => {
-    try {
-        const grade = sanitizeInput(req.body?.grade || "").trim();
-        const section = sanitizeInput(req.body?.section || "").trim();
-        const room = sanitizeInput(req.body?.room || "").trim();
-        const students = Math.max(0, parseInt(req.body?.students, 10) || 0);
-
-        if (!grade || !section) {
-            return res.status(400).json({ error: "Grade level and section name are required." });
-        }
-
-        const existingSnap = await db.collection("grade_sections").where("grade", "==", grade).get();
-        const dup = existingSnap.docs.some((d) => String(d.data()?.section || "").trim().toLowerCase() === section.toLowerCase());
-        if (dup) {
-            return res.status(409).json({ error: `${grade} - ${section} is already registered.` });
-        }
-
-        const record = {
-            grade,
-            section,
-            room,
-            students,
-            registered: 0,
-            createdBy: req.user?.email || req.user?.uid || "admin",
-            createdAt: admin.firestore.FieldValue.serverTimestamp()
-        };
-        const ref = await db.collection("grade_sections").add(record);
-        await logAdminAction(req, "REGISTER_GRADE_SECTION", { id: ref.id, grade, section, room });
-        res.status(201).json({ success: true, section: { id: ref.id, grade, section, room, students, registered: 0 } });
-    } catch (err) {
-        res.status(500).json({ error: err.message || "Failed to register grade level section." });
-    }
-});
-
-app.delete("/admin/sections/:id", requireAuth, requireRole("admin"), verifyCSRF, async (req, res) => {
-    try {
-        const id = sanitizeInput(req.params.id || "").trim();
-        if (!id) return res.status(400).json({ error: "Section ID is required." });
-        await db.collection("grade_sections").doc(id).delete();
-        await logAdminAction(req, "DELETE_GRADE_SECTION", { id });
-        res.json({ success: true });
-    } catch (err) {
-        res.status(500).json({ error: err.message || "Failed to delete grade level section." });
     }
 });
 
