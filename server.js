@@ -5731,6 +5731,34 @@ app.post("/submit-review", submitReviewLimiter, submissionLimiter, requireAuth, 
     }
 });
 
+async function sendEmailViaEmailJS(templateParams, templateIdOverride = null) {
+    const serviceId = process.env.EMAILJS_SERVICE_ID;
+    const templateId = templateIdOverride || process.env.EMAILJS_TEMPLATE_ID;
+    const publicKey = process.env.EMAILJS_PUBLIC_KEY;
+    const privateKey = process.env.EMAILJS_PRIVATE_KEY;
+    if (!serviceId || !templateId || !publicKey) {
+        return { sent: false, skipped: true, reason: "EmailJS not configured." };
+    }
+    const payload = {
+        service_id: serviceId,
+        template_id: templateId,
+        user_id: publicKey,
+        template_params: templateParams || {}
+    };
+    if (privateKey) payload.accessToken = privateKey;
+    await axios.post("https://api.emailjs.com/api/v1.0/email/send", payload, {
+        headers: { "Content-Type": "application/json" },
+        timeout: 10000
+    });
+    return { sent: true };
+}
+
+function formatRoleLabel(role) {
+    if (role === "superadmin") return "Super Administrator";
+    if (role === "election_officer") return "Encoder";
+    return "Election Administrator";
+}
+
 // --- ONE-TIME ADMIN INVITATION AUTHORIZATION ---
 app.get("/invite/verify", async (req, res) => {
     try {
@@ -5809,26 +5837,59 @@ app.post("/invite/accept", async (req, res) => {
             });
         });
 
-        await admin.auth().updateUser(invData.uid, {
-            password,
-            emailVerified: true,
-            displayName: invData.name || undefined
-        });
-        await admin.auth().setCustomUserClaims(invData.uid, {
+        let userRecord = null;
+        try {
+            userRecord = await admin.auth().getUserByEmail(invData.email);
+            userRecord = await admin.auth().updateUser(userRecord.uid, {
+                password,
+                emailVerified: true,
+                displayName: invData.name || userRecord.displayName || undefined
+            });
+        } catch (lookupErr) {
+            if (lookupErr.code !== "auth/user-not-found") throw lookupErr;
+            userRecord = await admin.auth().createUser({
+                email: invData.email,
+                password,
+                displayName: invData.name || undefined,
+                emailVerified: true
+            });
+        }
+
+        await admin.auth().setCustomUserClaims(userRecord.uid, {
             role: invData.role || "admin",
             admin: invData.role === "admin" || invData.role === "superadmin"
         });
 
+        await invRef.set({ uid: userRecord.uid }, { merge: true }).catch(() => {});
+
+        const origin = req.headers.origin || `${req.protocol}://${req.get("host")}`;
+        let emailResult = { sent: false };
+        try {
+            emailResult = await sendEmailViaEmailJS({
+                to_email: invData.email,
+                to_name: invData.name || "Administrator",
+                assigned_role: formatRoleLabel(invData.role),
+                organization: invData.organization || "",
+                school_name: invData.schoolName || "",
+                login_url: `${origin}/admin-1%20copy.html`,
+                subject: "Your E-Boto Administrator Account is Active",
+                message: `Your administrator account (${invData.email}) is now active as ${formatRoleLabel(invData.role)}.`
+            }, process.env.EMAILJS_WELCOME_TEMPLATE_ID || process.env.EMAILJS_TEMPLATE_ID);
+        } catch (mailErr) {
+            console.warn("[EmailJS] Welcome email failed:", mailErr.message);
+            emailResult = { sent: false, error: mailErr.message };
+        }
+
         await db.collection("admin_audit").add({
             action: "ACCEPT_ADMIN_INVITE",
-            adminId: invData.uid,
+            adminId: userRecord.uid,
             adminEmail: invData.email || null,
-            newValue: { role: invData.role, email: invData.email },
+            newValue: { role: invData.role, email: invData.email, emailSent: emailResult.sent === true },
             ip: req.ip || null,
             createdAt: admin.firestore.FieldValue.serverTimestamp()
         }).catch(() => {});
 
-        return res.json({ success: true, email: invData.email, role: invData.role });
+        return res.json({ success: true, uid: userRecord.uid, email: invData.email, role: invData.role, emailSent: emailResult.sent === true });
     } catch (err) {
         return res.status(err.statusCode || 500).json({ error: err.message || "Failed to activate administrator account." });
     }
@@ -5911,18 +5972,6 @@ app.post("/admin/users/invite-batch", requireAuth, requireRole("superadmin"), ve
                     continue;
                 }
 
-                const tempPassword = crypto.randomBytes(18).toString("base64url") + "A1!";
-                const user = await admin.auth().createUser({
-                    email: inv.email,
-                    displayName: inv.name,
-                    password: tempPassword,
-                    emailVerified: false
-                });
-                await admin.auth().setCustomUserClaims(user.uid, {
-                    role: inv.role,
-                    admin: inv.role === "admin" || inv.role === "superadmin"
-                });
-
                 const rawToken = crypto.randomBytes(32).toString("hex");
                 const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
                 const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
@@ -5932,7 +5981,7 @@ app.post("/admin/users/invite-batch", requireAuth, requireRole("superadmin"), ve
                 const inviteUrl = `${origin}/accept-invite.html?token=${encodeURIComponent(rawToken)}`;
 
                 await db.collection("admin_invitations").doc(tokenHash).set({
-                    uid: user.uid,
+                    uid: null,
                     name: inv.name,
                     email: inv.email,
                     role: inv.role,
@@ -5946,8 +5995,26 @@ app.post("/admin/users/invite-batch", requireAuth, requireRole("superadmin"), ve
                     createdAt: admin.firestore.FieldValue.serverTimestamp()
                 });
 
+                let emailSent = false;
+                try {
+                    const mailRes = await sendEmailViaEmailJS({
+                        to_email: inv.email,
+                        to_name: inv.name,
+                        assigned_role: formatRoleLabel(inv.role),
+                        organization: instInfo?.profile?.orgName || "",
+                        school_name: instInfo?.profile?.schoolName || "",
+                        invite_url: inviteUrl,
+                        invitation_token: rawToken,
+                        expires_in: "24 hours",
+                        subject: "You've been invited to join E-Boto"
+                    }, process.env.EMAILJS_INVITE_TEMPLATE_ID || process.env.EMAILJS_TEMPLATE_ID);
+                    emailSent = mailRes.sent === true;
+                } catch (mailErr) {
+                    console.warn("[EmailJS] Invite email failed:", mailErr.message);
+                }
+
                 createdCount++;
-                results.push({ email: inv.email, name: inv.name, role: inv.role, uid: user.uid, status: "created", inviteUrl, expiresAt: expiresAt.toISOString() });
+                results.push({ email: inv.email, name: inv.name, role: inv.role, status: "created", emailSent, inviteUrl, expiresAt: expiresAt.toISOString() });
             } catch (rowErr) {
                 skippedCount++;
                 results.push({ email: inv.email, name: inv.name, role: inv.role, status: "error", error: rowErr.message });
