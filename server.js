@@ -692,7 +692,9 @@ async function saveInstitutionProfile(body, req) {
             supporting: checkHex(bIn.supporting, "Supporting color", current.branding.supporting)
         },
         organizations: Array.isArray(incoming.organizations) ? incoming.organizations : current.organizations,
-        setupWizard: incoming.setupWizard !== undefined ? incoming.setupWizard : current.setupWizard,
+        setupWizard: incoming.setupWizard !== undefined
+            ? { ...(current.setupWizard || {}), ...(incoming.setupWizard || {}) }
+            : current.setupWizard,
         updatedAt: new Date().toISOString(),
         updatedBy: req.user?.email || req.user?.uid || "admin"
     });
