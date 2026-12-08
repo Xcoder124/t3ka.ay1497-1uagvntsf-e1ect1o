@@ -6027,7 +6027,7 @@ app.post("/admin/users/invite-batch", requireAuth, requireRole("superadmin"), ve
                 }
 
                 createdCount++;
-                results.push({ email: inv.email, name: inv.name, role: inv.role, status: "created", emailSent, inviteUrl, expiresAt: expiresAt.toISOString() });
+                results.push({ email: inv.email, name: inv.name, role: inv.role, status: "created", emailSent, expiresAt: expiresAt.toISOString() });
             } catch (rowErr) {
                 skippedCount++;
                 results.push({ email: inv.email, name: inv.name, role: inv.role, status: "error", error: rowErr.message });
