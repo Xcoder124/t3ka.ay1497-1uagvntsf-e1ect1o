@@ -547,6 +547,181 @@ async function updateUnifiedElectionConfig({ expectedVersion, req, auditAction, 
 
     return { config: nextConfig, lifecycle };
 }
+let institutionProfileCache = null;
+let institutionProfileLoadedAt = 0;
+const INSTITUTION_PROFILE_CACHE_TTL_MS = 30 * 60 * 1000;
+
+function defaultInstitutionProfile() {
+    return {
+        profile: {
+            schoolName: "",
+            orgName: "",
+            adminName: "",
+            adminTitle: "",
+            adminEmail: "",
+            authorized: false
+        },
+        branding: {
+            logoDataUrl: "",
+            logoName: "",
+            primary: "#1f5a0a",
+            accent: "#2a6f12",
+            supporting: "#7bbf3a"
+        },
+        organizations: [],
+        setupWizard: null,
+        updatedAt: null,
+        updatedBy: null
+    };
+}
+
+function normalizeInstitutionProfile(raw = {}) {
+    const base = defaultInstitutionProfile();
+    const p = raw.profile || {};
+    const b = raw.branding || {};
+    const orgsRaw = Array.isArray(raw.organizations) ? raw.organizations : [];
+    const orgs = [];
+    for (const o of orgsRaw) {
+        const name = String(o || "").trim();
+        if (name && !orgs.includes(name) && orgs.length < 10) orgs.push(name);
+    }
+    const orgName = String(p.orgName || "").trim();
+    if (orgName && !orgs.includes(orgName) && orgs.length < 10) orgs.unshift(orgName);
+
+    const hexOr = (val, fb) => (/^#[0-9a-fA-F]{6}$/.test(String(val || "").trim()) ? String(val).trim() : fb);
+    return {
+        profile: {
+            schoolName: String(p.schoolName || "").trim(),
+            orgName,
+            adminName: String(p.adminName || "").trim(),
+            adminTitle: String(p.adminTitle || "").trim(),
+            adminEmail: String(p.adminEmail || "").trim(),
+            authorized: p.authorized === true
+        },
+        branding: {
+            logoDataUrl: typeof b.logoDataUrl === "string" ? b.logoDataUrl : "",
+            logoName: String(b.logoName || "").trim(),
+            primary: hexOr(b.primary, base.branding.primary),
+            accent: hexOr(b.accent, base.branding.accent),
+            supporting: hexOr(b.supporting, base.branding.supporting)
+        },
+        organizations: orgs,
+        setupWizard: raw.setupWizard && typeof raw.setupWizard === "object" ? raw.setupWizard : null,
+        updatedAt: raw.updatedAt?.toDate ? raw.updatedAt.toDate().toISOString() : (raw.updatedAt || null),
+        updatedBy: raw.updatedBy || null
+    };
+}
+
+async function getInstitutionProfile(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && institutionProfileCache && (now - institutionProfileLoadedAt) < INSTITUTION_PROFILE_CACHE_TTL_MS) {
+        return institutionProfileCache;
+    }
+    const doc = await db.collection("settings").doc("institutionProfile").get();
+    const normalized = normalizeInstitutionProfile(doc.exists ? (doc.data() || {}) : {});
+    institutionProfileCache = normalized;
+    institutionProfileLoadedAt = now;
+    return normalized;
+}
+
+async function saveInstitutionProfile(body, req) {
+    const current = await getInstitutionProfile(false);
+    const incoming = body || {};
+    const pIn = incoming.profile || {};
+    const bIn = incoming.branding || {};
+
+    const schoolName = pIn.schoolName !== undefined ? String(pIn.schoolName).trim() : current.profile.schoolName;
+    const orgName = pIn.orgName !== undefined ? String(pIn.orgName).trim() : current.profile.orgName;
+    const adminName = pIn.adminName !== undefined ? String(pIn.adminName).trim() : current.profile.adminName;
+    const adminTitle = pIn.adminTitle !== undefined ? String(pIn.adminTitle).trim() : current.profile.adminTitle;
+    const adminEmail = pIn.adminEmail !== undefined ? String(pIn.adminEmail).trim() : current.profile.adminEmail;
+    const authorized = pIn.authorized !== undefined ? (pIn.authorized === true) : current.profile.authorized;
+
+    if (incoming.requireComplete !== false && incoming.profile) {
+        if (schoolName.length < 3) {
+            const err = new Error("Enter the full institution name (at least 3 characters).");
+            err.code = "VALIDATION_ERROR"; throw err;
+        }
+        if (orgName.length < 3) {
+            const err = new Error("Enter the organization name (at least 3 characters).");
+            err.code = "VALIDATION_ERROR"; throw err;
+        }
+        if (adminName.length < 2) {
+            const err = new Error("Enter the name of the responsible administrator.");
+            err.code = "VALIDATION_ERROR"; throw err;
+        }
+        if (adminEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail)) {
+            const err = new Error("Enter a valid contact email address.");
+            err.code = "VALIDATION_ERROR"; throw err;
+        }
+        if (!authorized) {
+            const err = new Error("Administrator authorization must be confirmed.");
+            err.code = "VALIDATION_ERROR"; throw err;
+        }
+    }
+
+    const checkHex = (val, label, fb) => {
+        if (val === undefined) return fb;
+        const v = String(val).trim();
+        if (!/^#[0-9a-fA-F]{6}$/.test(v)) {
+            const err = new Error(label + " must be a 6-digit hex color such as #1f5a0a.");
+            err.code = "VALIDATION_ERROR"; throw err;
+        }
+        return v;
+    };
+
+    const logoDataUrl = bIn.logoDataUrl !== undefined ? String(bIn.logoDataUrl || "") : current.branding.logoDataUrl;
+    if (logoDataUrl) {
+        if (!logoDataUrl.startsWith("data:image/")) {
+            const err = new Error("Invalid logo format.");
+            err.code = "VALIDATION_ERROR"; throw err;
+        }
+        if (logoDataUrl.length > 2800000) {
+            const err = new Error("Logo file must be 2 MB or smaller.");
+            err.code = "VALIDATION_ERROR"; throw err;
+        }
+    }
+
+    const nextNormalized = normalizeInstitutionProfile({
+        profile: { schoolName, orgName, adminName, adminTitle, adminEmail, authorized },
+        branding: {
+            logoDataUrl,
+            logoName: bIn.logoName !== undefined ? String(bIn.logoName || "").trim() : current.branding.logoName,
+            primary: checkHex(bIn.primary, "Primary color", current.branding.primary),
+            accent: checkHex(bIn.accent, "Accent color", current.branding.accent),
+            supporting: checkHex(bIn.supporting, "Supporting color", current.branding.supporting)
+        },
+        organizations: Array.isArray(incoming.organizations) ? incoming.organizations : current.organizations,
+        setupWizard: incoming.setupWizard !== undefined ? incoming.setupWizard : current.setupWizard,
+        updatedAt: new Date().toISOString(),
+        updatedBy: req.user?.email || req.user?.uid || "admin"
+    });
+
+    await db.collection("settings").doc("institutionProfile").set({
+        profile: nextNormalized.profile,
+        branding: nextNormalized.branding,
+        organizations: nextNormalized.organizations,
+        setupWizard: nextNormalized.setupWizard,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedBy: nextNormalized.updatedBy
+    }, { merge: true });
+
+    institutionProfileCache = nextNormalized;
+    institutionProfileLoadedAt = Date.now();
+
+    await db.collection("admin_audit").add({
+        action: "UPDATE_INSTITUTION_PROFILE",
+        adminId: req.user?.uid || null,
+        adminEmail: req.user?.email || null,
+        previousValue: { profile: current.profile, organizations: current.organizations },
+        newValue: { profile: nextNormalized.profile, organizations: nextNormalized.organizations },
+        ip: req.ip || null,
+        createdAt: admin.firestore.FieldValue.serverTimestamp()
+    }).catch(() => {});
+
+    return nextNormalized;
+}
+
 const STRICT_PROTOCOLS_DEFAULT_MAX_DEVICES = 30;
 const STRICT_PROTOCOLS_MAX_LIMIT = 60;
 const STRICT_PROTOCOLS_CACHE_TTL_MS = 30 * 1000;
@@ -5769,26 +5944,17 @@ app.use("/admin", requireAuth, requireRole("admin"), adminLimiter, (req, res, ne
 
 app.get("/admin/voters", async (req, res) => {
     try {
-        res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-        res.set("Pragma", "no-cache");
-
-        const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
-        if (forceRefresh) {
-            await invalidateVotersCache();
-        } else if (VotersStaticCache.data.length === 0 || !VotersStaticCache.lastUpdated) {
+        if (VotersStaticCache.data.length === 0) {
             while (VotersStaticCache.isLoading) {
                 await new Promise(r => setTimeout(r, 25));
             }
-            if (VotersStaticCache.data.length === 0 || !VotersStaticCache.lastUpdated) {
+            if (VotersStaticCache.data.length === 0) {
                 await loadVotersStaticCache();
             }
         }
 
-        const returnAll = req.query.all === "1" || req.query.all === "true" || req.query.limit === "all";
-        const page = returnAll ? 1 : Math.max(1, parseInt(req.query.page || "1", 10));
-        const limit = returnAll
-            ? Math.max(1, VotersStaticCache.data.length)
-            : Math.min(100, Math.max(1, parseInt(req.query.limit || "50", 10)));
+        const page = Math.max(1, parseInt(req.query.page || "1", 10));
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || "50", 10)));
 
         const gradeFilter = sanitizeInput(req.query.grade || "ALL");
         const search = sanitizeInput((req.query.search || "").toLowerCase().trim());
@@ -5991,16 +6157,6 @@ app.post("/admin/voters/add", async (req, res) => {
         const precomputedBcryptCode = await bcrypt.hash(accessCode.toUpperCase(), 10);
         const precomputedEncryptedCode = encryptAccessCode(accessCode);
 
-        // Ensure VotersStaticCache is initialized before building lookup map
-        if (!VotersStaticCache.lastUpdated) {
-            while (VotersStaticCache.isLoading) {
-                await new Promise(r => setTimeout(r, 25));
-            }
-            if (!VotersStaticCache.lastUpdated) {
-                await loadVotersStaticCache();
-            }
-        }
-
         // Build lookup map from in-memory VotersStaticCache (0 Firestore reads!)
         const existingByName = new Map();
         for (const v of VotersStaticCache.data) {
@@ -6081,19 +6237,9 @@ app.post("/admin/voters/add", async (req, res) => {
             await batch.commit();
         }
 
-        // Incrementally update in-memory cache and sort (0 Firestore reads!)
+        // Incrementally update in-memory cache (0 Firestore reads!)
         if (newCacheEntries.length > 0) {
-            for (const entry of newCacheEntries) {
-                if (!LiveVoterStatus[entry.id]) {
-                    LiveVoterStatus[entry.id] = { hasVoted: false, isMissed: false, integrityStatus: "PENDING", votingStatus: "PENDING" };
-                }
-            }
             VotersStaticCache.data.push(...newCacheEntries);
-            VotersStaticCache.data.sort((a, b) => {
-                const gDiff = (parseInt(a.grade) || 0) - (parseInt(b.grade) || 0);
-                if (gDiff !== 0) return gDiff;
-                return (a.name || "").localeCompare(b.name || "");
-            });
             VotersStaticCache.lastUpdated = new Date().toISOString();
         }
 
@@ -6273,7 +6419,7 @@ app.post("/ai/voters/add", requireAIServiceOnly, aiMutationLimiter, async (req, 
 
         await batch.commit();
 
-        await invalidateVotersCache();
+        invalidateVotersCacheSoon(); // debounced: avoids 10k voter reads per request
 
         await logSecurityEvent("AI_SERVICE_ADD_VOTERS", req, {
             grade: targetGrade,
@@ -6827,19 +6973,45 @@ app.post("/admin/election/reset", requireAdminKey, async (req, res) => {
 
 app.get("/admin/election/state", async (req, res) => {
     try {
-        const unified = await getUnifiedElectionConfig(true);
+        const [unified, institutionProfile, activeSessionCount] = await Promise.all([
+            getUnifiedElectionConfig(true),
+            getInstitutionProfile(false),
+            getActiveSessionCountAndPrune()
+        ]);
         const nowMs = Date.now();
         const lifecycle = ElectionMgmt.deriveElectionLifecycle(unified, nowMs);
-        const activeSessionCount = await getActiveSessionCountAndPrune();
         return res.json({
             success: true,
             serverTimeMs: nowMs,
             activeSessionCount,
             config: unified,
-            lifecycle
+            lifecycle,
+            institutionProfile
         });
     } catch (e) {
         return res.status(500).json({ error: "Failed to load election state." });
+    }
+});
+
+app.get("/admin/settings/institution", async (req, res) => {
+    try {
+        const force = req.query?.refresh === "1";
+        const data = await getInstitutionProfile(force);
+        return res.json({ success: true, cached: !force, ...data });
+    } catch (e) {
+        return res.status(500).json({ error: "Failed to load institution settings." });
+    }
+});
+
+app.post("/admin/settings/institution", async (req, res) => {
+    try {
+        const saved = await saveInstitutionProfile(req.body || {}, req);
+        return res.json({ success: true, ...saved });
+    } catch (e) {
+        if (e.code === "VALIDATION_ERROR") {
+            return res.status(400).json({ error: e.message });
+        }
+        return res.status(500).json({ error: "Failed to save institution settings." });
     }
 });
 
