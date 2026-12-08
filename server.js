@@ -2146,22 +2146,39 @@ async function uploadToR2(json, hash, meta = {}) {
     const key = `archives/${safeName}-${ts}-${String(hash).slice(0, 8)}.enc.json`;
     const bodyBuf = Buffer.from(json, "utf8");
     const contentMd5 = crypto.createHash("md5").update(bodyBuf).digest("base64");
-    const extraHeaders = {
+    const baseHeaders = {
         "content-md5": contentMd5,
         "x-amz-meta-sha256": String(hash),
         "x-amz-meta-include": String(meta.include || "Everything")
     };
+
+    const lockEnabled = String(process.env.R2_OBJECT_LOCK_ENABLED || "").toLowerCase() === "true";
     const lockDays = parseInt(process.env.R2_OBJECT_LOCK_DAYS || "0", 10);
     let retainUntil = null;
-    if (Number.isFinite(lockDays) && lockDays > 0) {
+    const extraHeaders = { ...baseHeaders };
+    if (lockEnabled && Number.isFinite(lockDays) && lockDays > 0) {
         const mode = String(process.env.R2_OBJECT_LOCK_MODE || "GOVERNANCE").toUpperCase() === "COMPLIANCE" ? "COMPLIANCE" : "GOVERNANCE";
         retainUntil = new Date(Date.now() + lockDays * 86400000).toISOString();
         extraHeaders["x-amz-object-lock-mode"] = mode;
         extraHeaders["x-amz-object-lock-retain-until-date"] = retainUntil;
     }
 
-    const signed = signR2Request({ method: "PUT", key, body: bodyBuf, contentType: "application/json", extraHeaders });
-    await axios.put(signed.url, signed.payloadBuf, { headers: signed.headers, timeout: 60000, maxBodyLength: Infinity });
+    try {
+        const signed = signR2Request({ method: "PUT", key, body: bodyBuf, contentType: "application/json", extraHeaders });
+        await axios.put(signed.url, signed.payloadBuf, { headers: signed.headers, timeout: 60000, maxBodyLength: Infinity });
+    } catch (err) {
+        const status = err?.response?.status;
+        if (retainUntil && (status === 501 || status === 400)) {
+            console.warn("[R2] Object Lock headers rejected (status " + status + "); retrying upload without per-object lock headers.");
+            retainUntil = null;
+            const signedFallback = signR2Request({ method: "PUT", key, body: bodyBuf, contentType: "application/json", extraHeaders: baseHeaders });
+            await axios.put(signedFallback.url, signedFallback.payloadBuf, { headers: signedFallback.headers, timeout: 60000, maxBodyLength: Infinity });
+        } else {
+            const detail = typeof err?.response?.data === "string" ? err.response.data.match(/<Message>([^<]+)<\/Message>/i)?.[1] : null;
+            throw new Error(detail ? `Cloudflare R2 (${status || "error"}): ${detail}` : (err.message || "Failed to upload to Cloudflare R2."));
+        }
+    }
+
     return {
         key,
         hash,
