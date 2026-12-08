@@ -2052,15 +2052,20 @@ function decryptBackupPayload(jsonData) {
     return JSON.parse(decrypted);
 }
 
-async function createElectionBackup(db) {
+async function createElectionBackup(db, include = "Everything") {
+    const wantAll = include === "Everything" || !include;
+    const wantVoters = wantAll || include === "Voters only";
+    const wantCandidates = wantAll || include === "Candidates only";
+
     const [votesSnap, votersSnap, candidatesSnap] = await Promise.all([
-        db.collection("votes").get(),
-        db.collection("voters").get(),
-        db.collection("candidates").get()
+        wantAll ? db.collection("votes").get() : Promise.resolve({ size: 0, docs: [] }),
+        wantVoters ? db.collection("voters").get() : Promise.resolve({ size: 0, docs: [] }),
+        wantCandidates ? db.collection("candidates").get() : Promise.resolve({ size: 0, docs: [] })
     ]);
 
     const backup = {
         schemaVersion: 2,
+        include: include || "Everything",
         timestamp: new Date().toISOString(),
         totalVotes: votesSnap.size,
         votes: votesSnap.docs.map(d => ({ _docId: d.id, ...d.data() })),
@@ -2075,6 +2080,105 @@ async function createElectionBackup(db) {
     const json = encryptBackupPayload(JSON.stringify(backup));
     const hash = crypto.createHash("sha256").update(json).digest("hex");
     return { json, hash };
+}
+
+function isR2Configured() {
+    return !!(process.env.R2_ACCOUNT_ID && process.env.R2_ACCESS_KEY_ID && process.env.R2_SECRET_ACCESS_KEY && process.env.R2_BUCKET_NAME);
+}
+
+function hmacSha256(key, data, encoding) {
+    return crypto.createHmac("sha256", key).update(data, "utf8").digest(encoding);
+}
+
+function signR2Request({ method, key, body = "", contentType = "application/octet-stream", extraHeaders = {} }) {
+    const accountId = String(process.env.R2_ACCOUNT_ID || "").trim();
+    const accessKey = String(process.env.R2_ACCESS_KEY_ID || "").trim();
+    const secretKey = String(process.env.R2_SECRET_ACCESS_KEY || "").trim();
+    const bucket = String(process.env.R2_BUCKET_NAME || "").trim();
+    const host = `${accountId}.r2.cloudflarestorage.com`;
+    const canonicalUri = `/${encodeURIComponent(bucket)}/${String(key).split("/").map(encodeURIComponent).join("/")}`;
+    const now = new Date();
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+    const dateStamp = amzDate.slice(0, 8);
+    const payloadBuf = Buffer.isBuffer(body) ? body : Buffer.from(body || "", "utf8");
+    const payloadHash = crypto.createHash("sha256").update(payloadBuf).digest("hex");
+
+    const headers = {
+        host,
+        "x-amz-content-sha256": payloadHash,
+        "x-amz-date": amzDate,
+        ...extraHeaders
+    };
+    if (method === "PUT" || method === "POST") {
+        headers["content-type"] = contentType;
+        headers["content-length"] = String(payloadBuf.length);
+    }
+
+    const sortedKeys = Object.keys(headers).map((k) => k.toLowerCase()).sort();
+    const lowerMap = {};
+    for (const k of Object.keys(headers)) lowerMap[k.toLowerCase()] = String(headers[k]).trim();
+    const canonicalHeaders = sortedKeys.map((k) => `${k}:${lowerMap[k]}\n`).join("");
+    const signedHeaders = sortedKeys.join(";");
+    const canonicalRequest = [method, canonicalUri, "", canonicalHeaders, signedHeaders, payloadHash].join("\n");
+    const credentialScope = `${dateStamp}/auto/s3/aws4_request`;
+    const stringToSign = ["AWS4-HMAC-SHA256", amzDate, credentialScope, crypto.createHash("sha256").update(canonicalRequest, "utf8").digest("hex")].join("\n");
+
+    const kDate = hmacSha256("AWS4" + secretKey, dateStamp);
+    const kRegion = hmacSha256(kDate, "auto");
+    const kService = hmacSha256(kRegion, "s3");
+    const kSigning = hmacSha256(kService, "aws4_request");
+    const signature = hmacSha256(kSigning, stringToSign, "hex");
+
+    const authHeader = `AWS4-HMAC-SHA256 Credential=${accessKey}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+    return {
+        url: `https://${host}${canonicalUri}`,
+        headers: { ...headers, Authorization: authHeader },
+        payloadBuf
+    };
+}
+
+async function uploadToR2(json, hash, meta = {}) {
+    if (!isR2Configured()) {
+        throw new Error("Cloudflare R2 is not configured (set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME).");
+    }
+    const safeName = String(meta.name || "election-backup").replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "election-backup";
+    const ts = Date.now();
+    const key = `archives/${safeName}-${ts}-${String(hash).slice(0, 8)}.enc.json`;
+    const bodyBuf = Buffer.from(json, "utf8");
+    const contentMd5 = crypto.createHash("md5").update(bodyBuf).digest("base64");
+    const extraHeaders = {
+        "content-md5": contentMd5,
+        "x-amz-meta-sha256": String(hash),
+        "x-amz-meta-include": String(meta.include || "Everything")
+    };
+    const lockDays = parseInt(process.env.R2_OBJECT_LOCK_DAYS || "0", 10);
+    let retainUntil = null;
+    if (Number.isFinite(lockDays) && lockDays > 0) {
+        const mode = String(process.env.R2_OBJECT_LOCK_MODE || "GOVERNANCE").toUpperCase() === "COMPLIANCE" ? "COMPLIANCE" : "GOVERNANCE";
+        retainUntil = new Date(Date.now() + lockDays * 86400000).toISOString();
+        extraHeaders["x-amz-object-lock-mode"] = mode;
+        extraHeaders["x-amz-object-lock-retain-until-date"] = retainUntil;
+    }
+
+    const signed = signR2Request({ method: "PUT", key, body: bodyBuf, contentType: "application/json", extraHeaders });
+    await axios.put(signed.url, signed.payloadBuf, { headers: signed.headers, timeout: 60000, maxBodyLength: Infinity });
+    return {
+        key,
+        hash,
+        sizeBytes: bodyBuf.length,
+        immutable: true,
+        retainUntil,
+        url: `r2://${process.env.R2_BUCKET_NAME}/${key}`
+    };
+}
+
+async function downloadFromR2(key) {
+    if (!isR2Configured()) {
+        throw new Error("Cloudflare R2 is not configured.");
+    }
+    const signed = signR2Request({ method: "GET", key });
+    const res = await axios.get(signed.url, { headers: signed.headers, responseType: "text", timeout: 60000 });
+    return res.data;
 }
 
 async function uploadToGitHub(json, hash) {
@@ -6195,6 +6299,76 @@ app.delete("/admin/advisers/:id", requireAuth, requireRole("admin"), verifyCSRF,
     }
 });
 
+// --- CLOUDFLARE R2 IMMUTABLE BACKUPS ---
+app.get("/admin/backups", requireAuth, requireRole("admin"), async (req, res) => {
+    try {
+        const snap = await db.collection("backup_history").orderBy("createdAtMs", "desc").limit(50).get();
+        const backups = snap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+        res.json({
+            r2Configured: isR2Configured(),
+            bucket: isR2Configured() ? process.env.R2_BUCKET_NAME : null,
+            backups,
+            lastBackup: backups[0] || null
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message || "Failed to load backup history." });
+    }
+});
+
+app.post("/admin/backups", requireAuth, requireRole("admin"), verifyCSRF, async (req, res) => {
+    try {
+        if (!isR2Configured()) {
+            return res.status(400).json({ error: "Cloudflare R2 is not configured. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_BUCKET_NAME in your server environment." });
+        }
+        const name = sanitizeInput(req.body?.name || "").trim() || `election-backup-${new Date().toISOString().slice(0, 10)}`;
+        const allowedIncludes = ["Everything", "Voters only", "Candidates only"];
+        const include = allowedIncludes.includes(req.body?.include) ? req.body.include : "Everything";
+
+        const { json, hash } = await createElectionBackup(db, include);
+        const r2Res = await uploadToR2(json, hash, { name, include });
+        const createdAtMs = Date.now();
+
+        const docRef = await db.collection("backup_history").add({
+            name,
+            include,
+            provider: "cloudflare-r2",
+            key: r2Res.key,
+            hash: r2Res.hash,
+            sizeBytes: r2Res.sizeBytes,
+            immutable: true,
+            retainUntil: r2Res.retainUntil || null,
+            createdBy: req.user?.email || req.user?.uid || "admin",
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            createdAtMs
+        });
+
+        await logAdminAction(req, "CREATE_IMMUTABLE_BACKUP", { id: docRef.id, name, include, key: r2Res.key, hash: r2Res.hash });
+        res.status(201).json({
+            success: true,
+            backup: { id: docRef.id, name, include, provider: "cloudflare-r2", key: r2Res.key, hash: r2Res.hash, sizeBytes: r2Res.sizeBytes, immutable: true, retainUntil: r2Res.retainUntil, createdAtMs }
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message || "Failed to create immutable R2 backup." });
+    }
+});
+
+app.get("/admin/backups/:id/download", requireAuth, requireRole("admin"), async (req, res) => {
+    try {
+        const id = sanitizeInput(req.params.id || "").trim();
+        const doc = await db.collection("backup_history").doc(id).get();
+        if (!doc.exists) return res.status(404).json({ error: "Backup record not found." });
+        const data = doc.data() || {};
+        if (!data.key) return res.status(400).json({ error: "Backup object key missing." });
+        const content = await downloadFromR2(data.key);
+        const filename = `${String(data.name || "backup").replace(/[^a-zA-Z0-9._-]+/g, "-")}.enc.json`;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+        res.send(content);
+    } catch (err) {
+        res.status(500).json({ error: err.message || "Failed to download backup from R2." });
+    }
+});
+
 // ============================================================================
 // 🛡️ QR RECOVERY INTEGRATION (spec v3)
 // ============================================================================
@@ -7021,7 +7195,26 @@ app.post("/admin/purge", requireAdminKey, async (req, res) => {
         }
         await logAdminAction(req, "PURGE_ELECTION_DATA", { initiated: true });
         const { json, hash } = await createElectionBackup(db);
-        const url = await uploadToGitHub(json, hash);
+        let url = null;
+        if (isR2Configured()) {
+            const r2Res = await uploadToR2(json, hash, { name: "pre-purge-archive", include: "Everything" });
+            url = r2Res.url;
+            await db.collection("backup_history").add({
+                name: "pre-purge-archive",
+                include: "Everything",
+                provider: "cloudflare-r2",
+                key: r2Res.key,
+                hash: r2Res.hash,
+                sizeBytes: r2Res.sizeBytes,
+                immutable: true,
+                retainUntil: r2Res.retainUntil || null,
+                createdBy: req.user?.email || "admin",
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                createdAtMs: Date.now()
+            });
+        } else {
+            url = await uploadToGitHub(json, hash);
+        }
 
         // Verify the backup BEFORE announcing it or deleting anything (the alert used to be created first).
         if (!hash || !url) {
