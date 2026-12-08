@@ -8547,6 +8547,242 @@ app.get("/api/admin/diagnostics", requireAuth, requireRole("admin"), async (req,
     }
 });
 
+// ============================================================================
+// THIRD-PARTY DATABASE HEALTH: CLOUD MONITORING & CLOUD BILLING API TELEMETRY
+// ============================================================================
+let _gcpAccessTokenCache = { token: null, expiresAt: 0 };
+let _fxRateCache = { rate: 64.17, updatedAt: 0 };
+let _firebaseUsageCache = { data: null, updatedAt: 0 };
+
+async function getGcpAccessToken() {
+    const now = Date.now();
+    if (_gcpAccessTokenCache.token && now < _gcpAccessTokenCache.expiresAt - 60_000) {
+        return _gcpAccessTokenCache.token;
+    }
+    const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+    const rawKey = process.env.FIREBASE_PRIVATE_KEY;
+    if (!clientEmail || !rawKey) throw new Error("Missing Firebase service account credentials");
+
+    const iat = Math.floor(now / 1000);
+    const exp = iat + 3600;
+    const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+    const claim = Buffer.from(JSON.stringify({
+        iss: clientEmail,
+        scope: "https://www.googleapis.com/auth/monitoring.read https://www.googleapis.com/auth/cloud-billing.readonly",
+        aud: "https://oauth2.googleapis.com/token",
+        iat,
+        exp
+    })).toString("base64url");
+
+    const sign = crypto.createSign("RSA-SHA256");
+    sign.update(`${header}.${claim}`);
+    const signature = sign.sign(rawKey.replace(/\\n/g, "\n"), "base64url");
+    const assertion = `${header}.${claim}.${signature}`;
+
+    const tokenRes = await axios.post(
+        "https://oauth2.googleapis.com/token",
+        new URLSearchParams({
+            grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            assertion
+        }),
+        { timeout: 10000 }
+    );
+    _gcpAccessTokenCache = {
+        token: tokenRes.data.access_token,
+        expiresAt: now + (Number(tokenRes.data.expires_in || 3600) * 1000)
+    };
+    return _gcpAccessTokenCache.token;
+}
+
+async function getUsdToPhpRate() {
+    const now = Date.now();
+    if (_fxRateCache.updatedAt && now - _fxRateCache.updatedAt < 6 * 3600_000) {
+        return _fxRateCache.rate;
+    }
+    try {
+        const res = await axios.get("https://open.er-api.com/v6/latest/USD", { timeout: 5000 });
+        const php = Number(res.data?.rates?.PHP);
+        if (Number.isFinite(php) && php > 20 && php < 200) {
+            _fxRateCache = { rate: Number(php.toFixed(2)), updatedAt: now };
+        }
+    } catch (_) {}
+    return _fxRateCache.rate;
+}
+
+async function queryCloudMonitoring(projectId, token, metricType, { startTime, endTime, aligner = "ALIGN_SUM", mode = "sum" }) {
+    const url = `https://monitoring.googleapis.com/v3/projects/${encodeURIComponent(projectId)}/timeSeries`;
+    const params = {
+        filter: `metric.type="${metricType}"`,
+        "interval.startTime": startTime,
+        "interval.endTime": endTime,
+        "aggregation.alignmentPeriod": "86400s",
+        "aggregation.perSeriesAligner": aligner
+    };
+    const res = await axios.get(url, {
+        params,
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: 10000
+    });
+    const series = Array.isArray(res.data?.timeSeries) ? res.data.timeSeries : [];
+    if (series.length === 0) return 0;
+
+    let total = 0;
+    let count = 0;
+    let latest = 0;
+    let latestTs = 0;
+
+    for (const ts of series) {
+        for (const pt of (ts.points || [])) {
+            const v = pt.value || {};
+            const num = Number(v.doubleValue ?? v.int64Value ?? v.distributionValue?.mean ?? 0);
+            if (!Number.isFinite(num)) continue;
+            total += num;
+            count++;
+            const ptTs = new Date(pt.interval?.endTime || 0).getTime();
+            if (ptTs >= latestTs) {
+                latestTs = ptTs;
+                latest = num;
+            }
+        }
+    }
+    if (mode === "latest") return latest;
+    if (mode === "mean") return count > 0 ? total / count : 0;
+    return total;
+}
+
+app.get("/api/admin/firebase-usage", requireAuth, requireRole("admin"), async (req, res) => {
+    try {
+        const forceRefresh = req.query?.refresh === "1";
+        const nowMs = Date.now();
+        if (!forceRefresh && _firebaseUsageCache.data && (nowMs - _firebaseUsageCache.updatedAt) < 60_000) {
+            res.set("Cache-Control", "no-store");
+            return res.json(_firebaseUsageCache.data);
+        }
+
+        const projectId = process.env.FIREBASE_PROJECT_ID;
+        const now = new Date();
+        const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0)).toISOString();
+        const dayStart = new Date(nowMs - 24 * 3600_000).toISOString();
+        const endTime = now.toISOString();
+
+        const [fxRate, activeConns] = await Promise.all([
+            getUsdToPhpRate(),
+            getActiveSessionCount().catch(() => 0)
+        ]);
+
+        const fallbackLatency = EBTelemetry.dbl?.s?.length
+            ? EBTelemetry.dbl.s[EBTelemetry.dbl.s.length - 1]
+            : 0;
+
+        const metrics = {
+            rtdb_store: 0, rtdb_dl: 0, rtdb_conn: activeConns, rtdb_rules: 0,
+            fs_store: 0, fs_reads: 0, fs_writes: 0, fs_deletes: 0, fs_load: 0, fs_rules: 0,
+            fn_inv: 0, fn_gbs: 0, fn_egress: 0, fn_load: fallbackLatency, fn_rules: 0,
+            st_store: 0, st_dl: 0, st_ops: 0, st_rules: 0
+        };
+
+        let source = "Live RTDB Telemetry + Cloud Billing Model";
+        let billingEnabled = null;
+        const warnings = [];
+
+        if (projectId) {
+            try {
+                const token = await getGcpAccessToken();
+                const safeMetric = async (type, opts) => {
+                    try {
+                        return await queryCloudMonitoring(projectId, token, type, opts);
+                    } catch (err) {
+                        if (err.response?.status === 403 && !warnings.includes("Grant roles/monitoring.viewer to service account")) {
+                            warnings.push("Grant roles/monitoring.viewer to service account");
+                        }
+                        return null;
+                    }
+                };
+
+                const [
+                    rtdbBytes, rtdbSentBytes, rtdbConns, rtdbRules,
+                    fsReads, fsWrites, fsDeletes, fsRules,
+                    fnInv, fnTimeMs, fnEgressBytes,
+                    stBytes, stSentBytes, stOps,
+                    billingInfoRes
+                ] = await Promise.all([
+                    safeMetric("firebasedatabase.googleapis.com/storage/total_bytes", { startTime: dayStart, endTime, aligner: "ALIGN_MEAN", mode: "latest" }),
+                    safeMetric("firebasedatabase.googleapis.com/network/sent_bytes_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    safeMetric("firebasedatabase.googleapis.com/network/active_connections", { startTime: dayStart, endTime, aligner: "ALIGN_MAX", mode: "latest" }),
+                    safeMetric("firebasedatabase.googleapis.com/rules/evaluation_count", { startTime: dayStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    safeMetric("firestore.googleapis.com/document/read_ops_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    safeMetric("firestore.googleapis.com/document/write_ops_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    safeMetric("firestore.googleapis.com/document/delete_ops_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    safeMetric("firestore.googleapis.com/rules/evaluation_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    safeMetric("cloudfunctions.googleapis.com/function/execution_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    safeMetric("cloudfunctions.googleapis.com/function/execution_times", { startTime: dayStart, endTime, aligner: "ALIGN_MEAN", mode: "mean" }),
+                    safeMetric("cloudfunctions.googleapis.com/function/network_egress", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    safeMetric("storage.googleapis.com/storage/total_bytes", { startTime: dayStart, endTime, aligner: "ALIGN_MEAN", mode: "latest" }),
+                    safeMetric("storage.googleapis.com/network/sent_bytes_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    safeMetric("storage.googleapis.com/api/request_count", { startTime: monthStart, endTime, aligner: "ALIGN_SUM", mode: "sum" }),
+                    axios.get(`https://cloudbilling.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/billingInfo`, {
+                        headers: { Authorization: `Bearer ${token}` },
+                        timeout: 8000
+                    }).catch(() => null)
+                ]);
+
+                const GB = 1024 * 1024 * 1024;
+                if (rtdbBytes !== null) metrics.rtdb_store = Number((rtdbBytes / GB).toFixed(4));
+                if (rtdbSentBytes !== null) metrics.rtdb_dl = Number((rtdbSentBytes / GB).toFixed(4));
+                if (rtdbConns !== null) metrics.rtdb_conn = Math.max(activeConns, Math.round(rtdbConns));
+                if (rtdbRules !== null) metrics.rtdb_rules = Math.round(rtdbRules);
+
+                if (fsReads !== null) metrics.fs_reads = Math.round(fsReads);
+                if (fsWrites !== null) metrics.fs_writes = Math.round(fsWrites);
+                if (fsDeletes !== null) metrics.fs_deletes = Math.round(fsDeletes);
+                if (fsRules !== null) metrics.fs_rules = Math.round(fsRules);
+                metrics.fs_load = Math.round((metrics.fs_reads + metrics.fs_writes) / Math.max(1, now.getUTCDate() * 86400));
+
+                if (fnInv !== null) metrics.fn_inv = Math.round(fnInv);
+                if (fnTimeMs !== null && fnTimeMs > 0) metrics.fn_load = Math.round(fnTimeMs);
+                if (fnEgressBytes !== null) metrics.fn_egress = Number((fnEgressBytes / GB).toFixed(4));
+                metrics.fn_gbs = Math.round(metrics.fn_inv * ((metrics.fn_load || 150) / 1000) * 0.25);
+                metrics.fn_rules = metrics.fn_inv;
+
+                if (stBytes !== null) metrics.st_store = Number((stBytes / GB).toFixed(4));
+                if (stSentBytes !== null) metrics.st_dl = Number((stSentBytes / GB).toFixed(4));
+                if (stOps !== null) {
+                    metrics.st_ops = Math.round(stOps);
+                    metrics.st_rules = Math.round(stOps);
+                }
+
+                if (billingInfoRes?.data) {
+                    billingEnabled = billingInfoRes.data.billingEnabled === true;
+                }
+
+                const anyMonitoringHit = [rtdbBytes, rtdbSentBytes, fsReads, fnInv, stBytes].some(v => v !== null);
+                if (anyMonitoringHit) {
+                    source = "Cloud Monitoring & Billing API";
+                }
+            } catch (gcpErr) {
+                warnings.push(gcpErr.message);
+            }
+        }
+
+        const payload = {
+            success: true,
+            source,
+            fxRate,
+            billingEnabled,
+            warnings,
+            metrics,
+            syncedAt: endTime
+        };
+
+        _firebaseUsageCache = { data: payload, updatedAt: nowMs };
+        res.set("Cache-Control", "no-store");
+        return res.json(payload);
+    } catch (e) {
+        console.error("[FIREBASE USAGE]", e);
+        return res.status(500).json({ error: "Failed to load Firebase usage telemetry" });
+    }
+});
+
 // ============================================
 // AI INTEGRATION FOR NAME VALIDATION
 // ============================================
